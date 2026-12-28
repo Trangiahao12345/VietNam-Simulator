@@ -3362,6 +3362,155 @@
       try { if (this.hostConn && this.hostConn.open) { this.hostConn.send(msg); return true; } } catch (_) {}
       return false;
     },
+    _pendingDecision: null,
+    _pendingTimer: null,
+    isRemotePlayer(p) {
+      return !!(this.isOnlineMatch && this.isHost && p && !p.isBot && p.id !== 0);
+    },
+    askRemote(p, payload, onDecision) {
+      if (this._pendingTimer) { clearTimeout(this._pendingTimer); this._pendingTimer = null; }
+      this._pendingDecision = { clientId: p.clientId, playerId: p.id, cb: onDecision };
+      this.syncState(true);
+      this.broadcast({ type: 'PROMPT', targetPlayerId: p.id, payload });
+      toast(`⏳ Đang chờ ${p.name} chọn...`);
+      this._pendingTimer = setTimeout(() => {
+        if (this._pendingDecision) {
+          const cb = this._pendingDecision.cb;
+          this._pendingDecision = null;
+          toast(`${p.name} hết giờ chọn — tự bỏ qua.`);
+          cb({ action: 'skip' });
+        }
+      }, 35000);
+    },
+    resolveRemoteDecision(clientId, decision) {
+      if (!this._pendingDecision) return;
+      if (this._pendingDecision.clientId && clientId && this._pendingDecision.clientId !== clientId) return;
+      if (this._pendingTimer) { clearTimeout(this._pendingTimer); this._pendingTimer = null; }
+      const cb = this._pendingDecision.cb;
+      this._pendingDecision = null;
+      cb(decision || { action: 'skip' });
+    },
+    handleClientPrompt(payload) {
+      if (!payload || !payload.kind) return;
+      const sendDec = (decision) => {
+        closeModal();
+        this.sendToHost({ type: 'CLIENT_DECISION', clientId: myClientId, decision });
+      };
+      if (payload.kind === 'buy_empty') {
+        const opts = payload.options || [];
+        $('modalRoot').innerHTML = `
+          <div class="modal-backdrop"><div class="prop-modal-card" style="max-width:420px;">
+            <div class="prop-header">
+              <div class="prop-pin">🏠</div>
+              <div class="prop-title">${payload.tileName}</div>
+              <button id="rcSkip" class="prop-close">✕</button>
+            </div>
+            <div class="text-xs font-bold text-amber-950 mb-2">Chọn cấp muốn mua/xây ngay:</div>
+            <div class="grid grid-cols-1 gap-2">
+              ${opts.map(o => `
+                <button data-lv="${o.level}" class="rc-opt flex items-center justify-between px-3 py-2 rounded-xl bg-white hover:bg-amber-50 border-2 border-amber-400 text-xs font-black text-amber-950 cursor-pointer">
+                  <span>${o.label}</span>
+                  <span class="px-2 py-0.5 rounded-lg bg-amber-400 text-amber-950">${fmt(o.cost)}</span>
+                </button>
+              `).join('')}
+            </div>
+          </div></div>`;
+        const c = $('modalRoot').firstElementChild?.firstElementChild;
+        if (c) {
+          c.querySelector('#rcSkip').addEventListener('click', () => sendDec({ action: 'skip' }));
+          c.querySelectorAll('.rc-opt').forEach(b => b.addEventListener('click', () => sendDec({ action: 'buy', level: Number(b.dataset.lv) })));
+        }
+      } else if (payload.kind === 'upgrade_own') {
+        const opts = payload.options || [];
+        $('modalRoot').innerHTML = `
+          <div class="modal-backdrop"><div class="prop-modal-card" style="max-width:420px;">
+            <div class="prop-header">
+              <div class="prop-pin">🏗️</div>
+              <div class="prop-title">Nâng cấp ${payload.tileName}</div>
+              <button id="rcSkip" class="prop-close">✕</button>
+            </div>
+            <div class="grid grid-cols-1 gap-2">
+              ${opts.map(o => `
+                <button data-lv="${o.level}" class="rc-opt flex items-center justify-between px-3 py-2 rounded-xl bg-white hover:bg-amber-50 border-2 border-emerald-500 text-xs font-black text-amber-950 cursor-pointer">
+                  <span>${o.label}</span>
+                  <span class="px-2 py-0.5 rounded-lg bg-emerald-500 text-white">${fmt(o.cost)}</span>
+                </button>
+              `).join('')}
+            </div>
+          </div></div>`;
+        const c = $('modalRoot').firstElementChild?.firstElementChild;
+        if (c) {
+          c.querySelector('#rcSkip').addEventListener('click', () => sendDec({ action: 'skip' }));
+          c.querySelectorAll('.rc-opt').forEach(b => b.addEventListener('click', () => sendDec({ action: 'upgrade', level: Number(b.dataset.lv) })));
+        }
+      } else if (payload.kind === 'buyout') {
+        $('modalRoot').innerHTML = `
+          <div class="modal-backdrop"><div class="prop-modal-card" style="max-width:400px;">
+            <div class="prop-header">
+              <div class="prop-pin">💥</div>
+              <div class="prop-title">Chuyển Nhượng</div>
+              <button id="rcSkip" class="prop-close">✕</button>
+            </div>
+            <div class="transfer-bubble">Bạn có muốn mua lại <b>${payload.tileName}</b>?</div>
+            <div class="prop-bottom">
+              <div class="prop-stats">
+                <div class="prop-stat-row highlight"><span>Giá Mua Lại (x2)</span><span>➜ ${fmt(payload.cost)}</span></div>
+              </div>
+              <button id="rcBuyout" class="prop-buy-btn"><span class="prop-buy-label">Mua lại</span><span class="prop-buy-amt">💵 ${fmt(payload.cost)}</span></button>
+            </div>
+          </div></div>`;
+        const c = $('modalRoot').firstElementChild?.firstElementChild;
+        if (c) {
+          c.querySelector('#rcSkip').addEventListener('click', () => sendDec({ action: 'skip' }));
+          c.querySelector('#rcBuyout').addEventListener('click', () => sendDec({ action: 'buyout' }));
+        }
+      } else if (payload.kind === 'go_upgrade') {
+        const list = payload.items || [];
+        $('modalRoot').innerHTML = `
+          <div class="modal-backdrop"><div class="prop-modal-card" style="max-width:420px;">
+            <div class="prop-header">
+              <div class="prop-pin">⭐</div>
+              <div class="prop-title">Ô GO — Nâng Cấp Nhà</div>
+              <button id="rcSkip" class="prop-close">✕</button>
+            </div>
+            <div class="grid grid-cols-1 gap-2 max-h-60 overflow-y-auto slim-scroll">
+              ${list.map(it => `
+                <button data-tid="${it.id}" class="rc-go flex items-center justify-between px-3 py-2 rounded-xl bg-white hover:bg-amber-50 border-2 border-amber-400 text-xs font-black text-amber-950 cursor-pointer">
+                  <span>${it.name} (${it.nextLabel})</span>
+                  <span class="px-2 py-0.5 rounded-lg bg-amber-400">${fmt(it.cost)}</span>
+                </button>
+              `).join('')}
+            </div>
+          </div></div>`;
+        const c = $('modalRoot').firstElementChild?.firstElementChild;
+        if (c) {
+          c.querySelector('#rcSkip').addEventListener('click', () => sendDec({ action: 'skip' }));
+          c.querySelectorAll('.rc-go').forEach(b => b.addEventListener('click', () => sendDec({ action: 'go_up', tileId: Number(b.dataset.tid) })));
+        }
+      } else if (payload.kind === 'chance') {
+        showModal(`
+          <div class="text-center">
+            <div class="text-4xl mb-2">${payload.icon || '❓'}</div>
+            <div class="text-xs uppercase tracking-widest text-amber-400 font-bold">Thẻ Cơ hội</div>
+            <h3 class="text-xl font-black text-white mt-1">${payload.title}</h3>
+            <p class="text-sm text-slate-300 mt-2">${payload.desc}</p>
+            <button id="rcOk" class="mt-4 w-full py-2.5 rounded-xl bg-amber-400 text-slate-950 font-black cursor-pointer">Thực hiện</button>
+          </div>`, (c) => c.querySelector('#rcOk').addEventListener('click', () => sendDec({ action: 'ok' })));
+      } else if (payload.kind === 'game') {
+        showModal(`
+          <div class="text-center">
+            <div class="text-3xl mb-1">🎯</div>
+            <h3 class="text-lg font-black text-white">Đỏ - Đen (+180K)</h3>
+            <div class="flex gap-2 mt-4">
+              <button id="rcRed" class="flex-1 py-2.5 rounded-xl bg-rose-600 text-white font-black cursor-pointer">🔴 Đỏ</button>
+              <button id="rcBlk" class="flex-1 py-2.5 rounded-xl bg-slate-700 text-white font-black cursor-pointer">⚫ Đen</button>
+            </div>
+          </div>`, (c) => {
+            c.querySelector('#rcRed').addEventListener('click', () => sendDec({ action: 'pick', choice: 'red' }));
+            c.querySelector('#rcBlk').addEventListener('click', () => sendDec({ action: 'pick', choice: 'black' }));
+          });
+      }
+    },
     syncState(force = false) {
       if (!this.isOnlineMatch || !this.isHost || !players.length || !tiles.length) return;
       const sendNow = () => {
@@ -3497,6 +3646,17 @@
               if (actingP && actingP.clientId && actingP.clientId === data.clientId) {
                 if (data.parity) selectedParity = data.parity;
                 handleRoll(typeof data.powerPct === 'number' ? data.powerPct : Math.random(), true);
+              }
+            } else if (data.type === 'CLIENT_DECISION' && this.isHost && this.isOnlineMatch) {
+              this.resolveRemoteDecision(data.clientId, data.decision);
+            } else if (data.type === 'CLIENT_TILE_PICK' && this.isHost && this.isOnlineMatch) {
+              const actingP = players[currentPlayerIdx];
+              if (actingP && actingP.clientId && actingP.clientId === data.clientId) {
+                if (phase === 'FESTIVAL_SELECT' && tiles[data.tileId] && tiles[data.tileId].owner === actingP.id) {
+                  applyFestival(actingP, data.tileId);
+                } else if (phase === 'TRAVEL_SELECT' && data.tileId !== 8 && tiles[data.tileId]) {
+                  executeTravel(actingP, data.tileId);
+                }
               }
             }
           });
@@ -3641,6 +3801,10 @@
               }
             } else if (data.type === 'STATE_SYNC') {
               this.applyRemoteState(data.state);
+            } else if (data.type === 'PROMPT') {
+              if (data.targetPlayerId === this.myPlayerId) {
+                this.handleClientPrompt(data.payload);
+              }
             }
           });
           conn.on('error', () => { clearTimeout(timer); fail('Không kết nối được tới chủ phòng.'); });
@@ -4753,13 +4917,23 @@
     const t = tiles[id];
     const p = players[currentPlayerIdx];
     if (phase === 'TRAVEL_SELECT' && p && !p.isBot) {
+      if (netP2P.isOnlineMatch && p.id !== netP2P.myPlayerId) return;
       if (id === 8) { toast('Không thể đi tới Côn Đảo!'); return; }
+      if (netP2P.isOnlineMatch && !netP2P.isHost) {
+        netP2P.sendToHost({ type: 'CLIENT_TILE_PICK', clientId: myClientId, tileId: id });
+        return;
+      }
       executeTravel(p, id); return;
     }
     if (phase === 'FESTIVAL_SELECT' && p && !p.isBot) {
+      if (netP2P.isOnlineMatch && p.id !== netP2P.myPlayerId) return;
       if (busy) return;
       if (!t || t.owner !== p.id || (t.type !== 'city' && t.type !== 'tourism')) {
         toast('Hãy chọn ô đất thuộc sở hữu của bạn!');
+        return;
+      }
+      if (netP2P.isOnlineMatch && !netP2P.isHost) {
+        netP2P.sendToHost({ type: 'CLIENT_TILE_PICK', clientId: myClientId, tileId: id });
         return;
       }
       applyFestival(p, id); return;
@@ -4996,6 +5170,17 @@
         }, getSpd().botActionMs);
         return;
       }
+      if (netP2P.isRemotePlayer(p)) {
+        const items = upgradable.map(ct => ({ id: ct.id, name: ct.name, nextLabel: LEVEL_NAMES[ct.level + 1], cost: getBuildCost(ct, ct.level + 1) }));
+        netP2P.askRemote(p, { kind: 'go_upgrade', items }, (dec) => {
+          if (dec && dec.action === 'go_up' && tiles[dec.tileId] && tiles[dec.tileId].owner === p.id) {
+            handleOwnProperty(p, tiles[dec.tileId]);
+          } else {
+            endSubAction();
+          }
+        });
+        return;
+      }
       $('modalRoot').innerHTML = `
         <div class="modal-backdrop">
           <div class="prop-modal-card" style="max-width:450px;">
@@ -5094,6 +5279,8 @@
       if (p.isBot) {
         toast(`${p.name} rút: ${card.title}`);
         setTimeout(() => applyChanceCard(p, card), getSpd().botActionMs);
+      } else if (netP2P.isRemotePlayer(p)) {
+        netP2P.askRemote(p, { kind: 'chance', icon: card.icon, title: card.title, desc: card.desc }, () => applyChanceCard(p, card));
       } else {
         showModal(`
           <div class="text-center">
@@ -5113,6 +5300,13 @@
         if (won) { p.money += 180; sfx.money(); }
         addLog(`🎯 <b>${p.name}</b> chơi Đỏ-Đen: ${won ? 'Thắng +180K!' : 'Không trúng.'}`, '#d8b4fe');
         setTimeout(endSubAction, getSpd().botActionMs);
+      } else if (netP2P.isRemotePlayer(p)) {
+        netP2P.askRemote(p, { kind: 'game' }, (dec) => {
+          const won = dec && dec.action === 'pick' && Math.random() < 0.55;
+          if (won) { p.money += 180; sfx.money(); }
+          addLog(`🎯 <b>${p.name}</b> chơi Đỏ-Đen: ${won ? 'Thắng +180K!' : 'Không trúng.'}`, '#d8b4fe');
+          renderHUD(); setTimeout(endSubAction, 350);
+        });
       } else openMinigameModal(p);
       return;
     }
@@ -5189,6 +5383,30 @@
       return;
     }
 
+    if (netP2P.isRemotePlayer(p)) {
+      const options = [];
+      if (t.type === 'tourism') {
+        options.push({ level: 0, label: `Mua ${t.name}`, cost: t.price });
+      } else {
+        const maxFirstLv = p.lapsCompleted >= 1 ? 3 : 2;
+        for (let lv = 0; lv <= maxFirstLv; lv++) {
+          const c = t.price + getBuildCost(t, lv);
+          if (p.money >= c) options.push({ level: lv, label: LEVEL_NAMES[lv], cost: c });
+        }
+      }
+      netP2P.askRemote(p, { kind: 'buy_empty', tileId: t.id, tileName: t.name, options }, (dec) => {
+        if (dec && dec.action === 'buy') {
+          const lv = t.type === 'city' ? Math.max(0, Math.min(3, Number(dec.level) || 0)) : 0;
+          const totalCost = t.price + (t.type === 'city' ? getBuildCost(t, lv) : 0);
+          if (p.money >= totalCost) {
+            p.money -= totalCost; t.owner = p.id; t.level = lv; sfx.buy();
+            addLog(`🏷️ <b>${p.name}</b> mua <b>${t.name}</b> (${fmt(totalCost)}).`);
+          }
+        }
+        renderHUD(); setTimeout(endSubAction, 300);
+      });
+      return;
+    }
     // First-time purchase unlocks Đất nền (0), Nhà phố (1), Chung cư (2); Khách sạn (3) is locked on round 1.
     let selectedLv = 0;
     if (t.type === 'city') {
@@ -5309,6 +5527,25 @@
       return;
     }
 
+    if (netP2P.isRemotePlayer(p)) {
+      const options = [];
+      for (let lv = t.level + 1; lv <= maxTarget; lv++) {
+        const c = getBuildCost(t, lv);
+        if (p.money >= c) options.push({ level: lv, label: `Lên ${LEVEL_NAMES[lv]}`, cost: c });
+      }
+      netP2P.askRemote(p, { kind: 'upgrade_own', tileId: t.id, tileName: t.name, options }, (dec) => {
+        if (dec && dec.action === 'upgrade') {
+          const lv = Math.max(t.level + 1, Math.min(maxTarget, Number(dec.level) || (t.level + 1)));
+          const c = getBuildCost(t, lv);
+          if (p.money >= c) {
+            p.money -= c; t.level = lv; sfx.build();
+            addLog(`🏗️ <b>${p.name}</b> nâng cấp <b>${t.name}</b> lên <b>${LEVEL_NAMES[lv]}</b> (${fmt(c)}).`);
+          }
+        }
+        renderHUD(); setTimeout(endSubAction, 300);
+      });
+      return;
+    }
     let selectedLv = t.level + 1;
     const tierIconsUp = ['🚩', '🏠', '🏘️', '🏨', '🏰'];
     const showUpPropModal = (html, onMount) => {
@@ -5474,6 +5711,21 @@
         }
         setTimeout(endSubAction, getSpd().postTurnMs);
       }, getSpd().botActionMs * 0.7);
+      return;
+    }
+    if (netP2P.isRemotePlayer(p)) {
+      netP2P.askRemote(p, { kind: 'buyout', tileId: t.id, tileName: t.name, cost: buyoutCost }, (dec) => {
+        if (dec && dec.action === 'buyout' && p.money >= buyoutCost) {
+          p.money -= buyoutCost; owner.money += buyoutCost; t.owner = p.id; sfx.buy();
+          addLog(`💥 <b>${p.name}</b> MUA LẠI <b>${t.name}</b> của ${owner.name} (${fmt(buyoutCost)})!`, '#fbbf24');
+          renderHUD();
+          if (t.type === 'city' && t.level < 4 && p.money >= getBuildCost(t, t.level + 1)) {
+            setTimeout(() => handleOwnProperty(p, t), 350);
+            return;
+          }
+        }
+        renderHUD(); setTimeout(endSubAction, 300);
+      });
       return;
     }
     const estRent = getRent(t);
