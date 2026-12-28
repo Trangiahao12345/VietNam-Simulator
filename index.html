@@ -3398,6 +3398,8 @@
     },
     applyRemoteState(s) {
       if (!s || !Array.isArray(s.players) || !Array.isArray(s.tiles)) return;
+      const wasOrder = (phase === 'ORDER_SELECT');
+      const oldPositions = players.map(pl => pl ? pl.pos : 0);
       s.tiles.forEach(rt => {
         if (tiles[rt.id]) {
           tiles[rt.id].owner = rt.owner;
@@ -3409,11 +3411,22 @@
       round = s.round;
       festivalTileId = s.festivalTileId;
       phase = s.phase;
+      if (phase === 'WAIT_ROLL') busy = false;
       if (Array.isArray(s.lastDice)) lastDice = s.lastDice;
       if (typeof s.matchSecondsLeft === 'number') matchSecondsLeft = s.matchSecondsLeft;
       pendingExtraRoll = !!s.pendingExtraRoll;
       doubleStreak = Number(s.doubleStreak) || 0;
       if ($('diceSumLabel') && typeof s.diceHtml === 'string') $('diceSumLabel').innerHTML = s.diceHtml;
+      if (wasOrder && phase !== 'ORDER_SELECT') {
+        closeModal();
+        startMatchTimer();
+        toast(`${players[currentPlayerIdx] ? players[currentPlayerIdx].name : 'Chủ phòng'} đi đầu tiên!`);
+      }
+      players.forEach((pl, idx) => {
+        if (pl && typeof oldPositions[idx] === 'number' && oldPositions[idx] !== pl.pos) {
+          if (typeof triggerPawnHop === 'function') triggerPawnHop(idx, pl.pos, 240);
+        }
+      });
       if (typeof renderHUD === 'function') renderHUD(true);
     },
     hostRoom(room, onReady, onErr) {
@@ -3611,6 +3624,21 @@
               this.myPlayerId = myIdx >= 0 ? myIdx : 1;
               closeModal();
               initMatch('online', mems);
+            } else if (data.type === 'ORDER_DONE') {
+              closeModal();
+              if (typeof data.firstPlayerIdx === 'number') currentPlayerIdx = data.firstPlayerIdx;
+              phase = 'WAIT_ROLL';
+              busy = false;
+              startMatchTimer();
+              renderHUD(true);
+              if (players[currentPlayerIdx]) toast(`${players[currentPlayerIdx].name} đi đầu tiên!`);
+            } else if (data.type === 'STEP_MOVE') {
+              if (players[data.playerId]) {
+                players[data.playerId].pos = data.pos;
+                if (typeof triggerPawnHop === 'function') triggerPawnHop(data.playerId, data.pos, Math.max(150, data.dur || 220));
+                renderPlayers();
+                if (viewMode === '2d') renderBoard2D();
+              }
             } else if (data.type === 'STATE_SYNC') {
               this.applyRemoteState(data.state);
             }
@@ -4576,6 +4604,18 @@
   }
 
   function openTurnOrderCardModal() {
+    if (netP2P.isOnlineMatch && !netP2P.isHost) {
+      $('modalRoot').innerHTML = `
+        <div class="modal-backdrop">
+          <div class="prop-modal-card text-center" style="max-width:360px;">
+            <div class="text-4xl mb-2">🃏</div>
+            <div class="text-base font-black text-amber-950">Đang chọn lượt đi đầu</div>
+            <div class="text-xs font-bold text-amber-800 mt-1">⏳ Chờ chủ phòng bốc thẻ bài...</div>
+          </div>
+        </div>
+      `;
+      return;
+    }
     const n = players.length;
     const ranks = Array.from({ length: n }, (_, i) => i + 1);
     for (let i = ranks.length - 1; i > 0; i--) {
@@ -4637,6 +4677,10 @@
           phase = 'WAIT_ROLL';
           startMatchTimer();
           renderHUD();
+          if (netP2P.isOnlineMatch && netP2P.isHost) {
+            netP2P.broadcast({ type: 'ORDER_DONE', firstPlayerIdx: currentPlayerIdx });
+            netP2P.syncState(true);
+          }
           startTurnTimer();
           maybeRunBot();
         };
@@ -4903,7 +4947,11 @@
       if (remaining <= 0) { setTimeout(() => resolveTile(p, rolledDouble), 320); return; }
       p.pos = (p.pos + 1) % 32;
       sfx.step();
-      triggerPawnHop(p.id, p.pos, Math.max(160, spd.stepMs - 55));
+      const hopDur = Math.max(160, spd.stepMs - 55);
+      triggerPawnHop(p.id, p.pos, hopDur);
+      if (netP2P.isOnlineMatch && netP2P.isHost) {
+        netP2P.broadcast({ type: 'STEP_MOVE', playerId: p.id, pos: p.pos, dur: hopDur });
+      }
       if (p.pos === 0) {
         p.lapsCompleted = (p.lapsCompleted || 0) + 1; p.money += 500; sfx.money();
         const gPos = tileWorldXZ(0); spawn3DRing(gPos.x, gPos.z, 0xfacc15, 2.8, 650); spawn3DBurst(gPos.x, 1.4, gPos.z, 0xfacc15, 16, 1.0); spawn3DFloatText(gPos.x, 2.5, gPos.z, '+500K', '#86efac');
