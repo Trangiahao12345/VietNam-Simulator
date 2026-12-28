@@ -3271,6 +3271,11 @@
             } else if (data.type === 'ROOM_UPDATE' && data.room) {
               activeRoom = data.room;
               if (this.onLobbyUpdate) this.onLobbyUpdate();
+            } else if (data.type === 'ROOM_CLOSED') {
+              clearTimeout(timer);
+              this.destroy(); activeRoom = null;
+              toast('Chủ phòng đã đóng phòng!');
+              openSetupModal();
             } else if (data.type === 'START_MATCH') {
               clearTimeout(timer);
               closeModal();
@@ -3292,6 +3297,162 @@
       }
     }
   };
+
+  /* ==================== LIVE ROOM AUTO-DISCOVERY (NO CODE NEEDED) ==================== */
+  const lobbyDir = {
+    HUB_ID: 'ctyphu-v2-global-lobby-hub',
+    bc: null,
+    hubPeer: null,
+    hubConn: null,
+    isHub: false,
+    hubClients: [],
+    roomsMap: {}, // code -> room summary
+    onChange: null,
+    started: false,
+    init() {
+      if (this.started) return;
+      this.started = true;
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          this.bc = new BroadcastChannel('ctyphu_lobby_v1');
+          this.bc.onmessage = (ev) => {
+            const d = ev.data;
+            if (!d || typeof d !== 'object') return;
+            if (d.type === 'UPSERT' && d.room) { this.roomsMap[d.room.code] = d.room; this.emit(); }
+            if (d.type === 'REMOVE' && d.code) { delete this.roomsMap[d.code]; this.emit(); }
+            if (d.type === 'LIST' && d.rooms) { this.merge(d.rooms); }
+          };
+        }
+      } catch (_) {}
+      this.connectHub();
+      setInterval(() => this.prune(), 8000);
+    },
+    prune() {
+      const now = Date.now();
+      let changed = false;
+      Object.keys(this.roomsMap).forEach(k => {
+        if (now - (this.roomsMap[k].updatedAt || 0) > 45000) {
+          delete this.roomsMap[k]; changed = true;
+        }
+      });
+      if (changed) this.emit();
+    },
+    merge(list) {
+      if (!Array.isArray(list)) return;
+      let changed = false;
+      list.forEach(r => {
+        if (r && r.code) { this.roomsMap[r.code] = r; changed = true; }
+      });
+      if (changed) this.emit();
+    },
+    getRooms() {
+      this.prune();
+      const map = { ...this.roomsMap };
+      loadSavedRooms().forEach(r => { if (r && r.code && !map[r.code]) map[r.code] = r; });
+      return Object.values(map).sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+    },
+    emit() { if (this.onChange) this.onChange(this.getRooms()); },
+    publishRoom(room) {
+      if (!room || !room.code) return;
+      const summary = {
+        code: room.code,
+        name: room.name,
+        host: room.host,
+        maxPlayers: room.maxPlayers,
+        playerCount: Array.isArray(room.members) ? room.members.length : 1,
+        stake: room.stake,
+        hasPass: !!room.pass,
+        updatedAt: Date.now()
+      };
+      this.roomsMap[summary.code] = summary;
+      this.emit();
+      try { if (this.bc) this.bc.postMessage({ type: 'UPSERT', room: summary }); } catch (_) {}
+      if (this.isHub) this.broadcastList();
+      else if (this.hubConn && this.hubConn.open) {
+        try { this.hubConn.send({ type: 'UPSERT', room: summary }); } catch (_) {}
+      }
+    },
+    removeRoom(code) {
+      if (!code) return;
+      delete this.roomsMap[code];
+      this.emit();
+      try { if (this.bc) this.bc.postMessage({ type: 'REMOVE', code }); } catch (_) {}
+      if (this.isHub) this.broadcastList();
+      else if (this.hubConn && this.hubConn.open) {
+        try { this.hubConn.send({ type: 'REMOVE', code }); } catch (_) {}
+      }
+    },
+    broadcastList() {
+      const rooms = Object.values(this.roomsMap);
+      this.hubClients.forEach(c => { try { if (c.open) c.send({ type: 'LIST', rooms }); } catch (_) {} });
+    },
+    connectHub() {
+      if (typeof Peer === 'undefined') return;
+      try {
+        const p = new Peer(this.HUB_ID, { config: P2P_ICE_CONFIG, debug: 0 });
+        this.hubPeer = p;
+        p.on('open', () => {
+          this.isHub = true;
+          this.emit();
+        });
+        p.on('connection', (conn) => {
+          this.hubClients.push(conn);
+          conn.on('open', () => {
+            try { conn.send({ type: 'LIST', rooms: Object.values(this.roomsMap) }); } catch (_) {}
+          });
+          conn.on('data', (d) => {
+            if (!d || typeof d !== 'object') return;
+            if (d.type === 'UPSERT' && d.room && d.room.code) {
+              this.roomsMap[d.room.code] = d.room;
+              this.emit();
+              this.broadcastList();
+            } else if (d.type === 'REMOVE' && d.code) {
+              delete this.roomsMap[d.code];
+              this.emit();
+              this.broadcastList();
+            } else if (d.type === 'GET_LIST') {
+              try { conn.send({ type: 'LIST', rooms: Object.values(this.roomsMap) }); } catch (_) {}
+            }
+          });
+          conn.on('close', () => { this.hubClients = this.hubClients.filter(x => x !== conn); });
+        });
+        p.on('error', (err) => {
+          if (err && err.type === 'unavailable-id') {
+            this.isHub = false;
+            try { p.destroy(); } catch (_) {}
+            this.joinExistingHub();
+          }
+        });
+      } catch (_) {}
+    },
+    joinExistingHub() {
+      if (typeof Peer === 'undefined') return;
+      try {
+        const p = new Peer(undefined, { config: P2P_ICE_CONFIG, debug: 0 });
+        this.hubPeer = p;
+        p.on('open', () => {
+          const conn = p.connect(this.HUB_ID, { reliable: true });
+          this.hubConn = conn;
+          conn.on('open', () => {
+            try { conn.send({ type: 'GET_LIST' }); } catch (_) {}
+            if (activeRoom && netP2P.isHost) this.publishRoom(activeRoom);
+          });
+          conn.on('data', (d) => {
+            if (d && d.type === 'LIST' && Array.isArray(d.rooms)) {
+              this.roomsMap = {};
+              d.rooms.forEach(r => { if (r && r.code) this.roomsMap[r.code] = r; });
+              this.emit();
+            }
+          });
+          conn.on('close', () => {
+            this.hubConn = null;
+            setTimeout(() => this.connectHub(), 3000);
+          });
+        });
+      } catch (_) {}
+    }
+  };
+  let lobbyHeartbeatTimer = null;
 
   loadUserProfile();
 
@@ -3523,7 +3684,11 @@
     clearInterval(matchTimerId);
     phase = 'SETUP';
     let step = 'home'; // 'home' | 'mode' | 'bot' | 'online' | 'room_wait'
-    let onlineTab = 'create';
+    let onlineTab = 'join';
+    lobbyDir.init();
+    lobbyDir.onChange = () => {
+      if (step === 'online' && onlineTab === 'join') renderLobby();
+    };
 
     const renderLobby = () => {
       let bodyHtml = '';
@@ -3589,7 +3754,7 @@
           </div>
         `;
       } else if (step === 'online') {
-        const rooms = loadSavedRooms();
+        const rooms = lobbyDir.getRooms();
         bodyHtml = `
           <div class="lobby-panel">
             <div class="lobby-banner">
@@ -3648,13 +3813,16 @@
                   </div>
                   <div class="space-y-1.5 max-h-44 overflow-y-auto slim-scroll">
                     ${rooms.length ? rooms.map(r => `
-                      <button data-rcode="${r.code}" class="join-saved-room w-full flex items-center justify-between px-3 py-2 rounded-xl bg-white hover:bg-amber-50 border-2 border-amber-300 text-left cursor-pointer">
-                        <div class="min-w-0">
-                          <div class="text-xs font-black text-amber-950 truncate">${r.pass ? '🔒 ' : ''}${r.name}</div>
-                          <div class="text-[10px] font-bold text-amber-800">Mã: <b>${r.code}</b> • Cược: ${fmt(r.stake)} • ${r.maxPlayers} người</div>
-                        </div>
-                        <span class="px-2.5 py-1 rounded-lg bg-sky-500 text-white text-[10px] font-black shrink-0">VÀO</span>
-                      </button>
+                      <div class="flex items-center gap-1.5">
+                        <button data-rcode="${r.code}" class="join-saved-room flex-1 min-w-0 flex items-center justify-between px-3 py-2 rounded-xl bg-white hover:bg-amber-50 border-2 border-amber-300 text-left cursor-pointer">
+                          <div class="min-w-0">
+                            <div class="text-xs font-black text-amber-950 truncate">${r.pass ? '🔒 ' : ''}${r.name}</div>
+                            <div class="text-[10px] font-bold text-amber-800">Mã: <b>${r.code}</b> • Cược: ${fmt(r.stake)} • ${r.playerCount || 1}/${r.maxPlayers} người</div>
+                          </div>
+                          <span class="px-2.5 py-1 rounded-lg bg-sky-500 text-white text-[10px] font-black shrink-0">VÀO</span>
+                        </button>
+                        ${(r.host === userProfile.username || loadSavedRooms().some(x => x.code === r.code)) ? `<button data-del-rcode="${r.code}" class="del-saved-room px-2.5 py-3 rounded-xl bg-rose-100 hover:bg-rose-200 border-2 border-rose-300 text-rose-700 text-xs font-black cursor-pointer shrink-0" title="Xóa phòng cũ">🗑️</button>` : ''}
+                      </div>
                     `).join('') : `<div class="text-center text-xs font-bold text-amber-800 py-5">Chưa có phòng nào. Hãy tạo phòng mới!</div>`}
                   </div>
                 </div>
@@ -3754,7 +3922,7 @@
       const playBtn = root.querySelector('#lobbyPlayBtn');
       if (playBtn) playBtn.addEventListener('click', () => { sfx.unlock(); step = 'mode'; renderLobby(); });
       const onlineQuick = root.querySelector('#lobbyOnlineQuick');
-      if (onlineQuick) onlineQuick.addEventListener('click', () => { sfx.unlock(); step = 'online'; onlineTab = 'create'; renderLobby(); });
+      if (onlineQuick) onlineQuick.addEventListener('click', () => { sfx.unlock(); step = 'online'; onlineTab = 'join'; renderLobby(); });
       const profBtn = root.querySelector('#lobbyProfileBtn');
       if (profBtn) profBtn.addEventListener('click', () => { sfx.unlock(); openProfileModal(renderLobby); });
       const admBtn = root.querySelector('#lobbyAdminBtn');
@@ -3763,7 +3931,19 @@
       if (rulesBtn) rulesBtn.addEventListener('click', () => { openRulesModal(); });
       const backBtn = root.querySelector('#lobbyBackBtn');
       if (backBtn) backBtn.addEventListener('click', () => {
-        if (step === 'room_wait') { netP2P.destroy(); activeRoom = null; step = 'online'; }
+        if (step === 'room_wait') {
+          if (activeRoom && activeRoom.code) {
+            const leftCode = activeRoom.code;
+            if (netP2P.isHost && netP2P.status === 'open') {
+              try { netP2P.broadcast({ type: 'ROOM_CLOSED' }); } catch (_) {}
+            }
+            const remaining = loadSavedRooms().filter(r => r.code !== leftCode);
+            saveRoomsList(remaining);
+            lobbyDir.removeRoom(leftCode);
+          }
+          clearInterval(lobbyHeartbeatTimer);
+          netP2P.destroy(); activeRoom = null; step = 'online';
+        }
         else if (step === 'bot' || step === 'online') step = 'mode';
         else step = 'home';
         renderLobby();
@@ -3793,9 +3973,19 @@
         list.unshift(room);
         saveRoomsList(list);
         activeRoom = room;
-        netP2P.onLobbyUpdate = () => { if (step === 'room_wait') renderLobby(); };
+        lobbyDir.publishRoom(room);
+        clearInterval(lobbyHeartbeatTimer);
+        lobbyHeartbeatTimer = setInterval(() => {
+          if (activeRoom && netP2P.isHost) lobbyDir.publishRoom(activeRoom);
+          else clearInterval(lobbyHeartbeatTimer);
+        }, 12000);
+        netP2P.onLobbyUpdate = () => {
+          if (activeRoom && netP2P.isHost) lobbyDir.publishRoom(activeRoom);
+          if (step === 'room_wait') renderLobby();
+        };
         netP2P.hostRoom(room, (st) => {
-          toast(st === 'open' ? `Phòng Online ${room.code} đã mở!` : `Đã tạo phòng ${room.code} (cục bộ)!`);
+          lobbyDir.publishRoom(room);
+          toast(st === 'open' ? `Phòng Online ${room.code} đã mở & hiện cho mọi người!` : `Đã tạo phòng ${room.code}!`);
         }, () => toast(`Lỗi P2P — giữ phòng ${room.code} cục bộ.`));
         sfx.buy();
         step = 'room_wait';
@@ -3829,8 +4019,33 @@
         }
       });
       root.querySelectorAll('.join-saved-room').forEach(b => b.addEventListener('click', () => {
-        const r = loadSavedRooms().find(x => x.code === b.dataset.rcode);
-        enterRoomObj(r);
+        const code = b.dataset.rcode;
+        const rMeta = lobbyDir.getRooms().find(x => x.code === code);
+        let pass = '';
+        if (rMeta && rMeta.hasPass) {
+          pass = prompt(`Phòng "${rMeta.name}" có mật khẩu. Nhập mật khẩu:`) || '';
+        }
+        if (typeof Peer !== 'undefined' && rMeta && rMeta.host !== userProfile.username) {
+          toast(`Đang vào phòng "${rMeta.name}"...`);
+          netP2P.onLobbyUpdate = () => { if (step === 'room_wait') renderLobby(); };
+          netP2P.joinRoom(code, pass, () => {
+            sfx.buy(); toast(`Đã vào phòng ${code}!`); step = 'room_wait'; renderLobby();
+          }, (errMsg) => {
+            const localR = loadSavedRooms().find(x => x.code === code);
+            if (localR) enterRoomObj(localR);
+            else toast(errMsg || 'Không thể vào phòng!');
+          });
+          return;
+        }
+        const localR = loadSavedRooms().find(x => x.code === code) || rMeta;
+        enterRoomObj(localR);
+      }));
+      root.querySelectorAll('.del-saved-room').forEach(b => b.addEventListener('click', () => {
+        const dc = b.dataset.delRcode;
+        saveRoomsList(loadSavedRooms().filter(x => x.code !== dc));
+        lobbyDir.removeRoom(dc);
+        toast('Đã xóa phòng cũ!');
+        renderLobby();
       }));
       const copyBtn = root.querySelector('#btnCopyRoomCode');
       if (copyBtn) copyBtn.addEventListener('click', () => {
@@ -3870,6 +4085,11 @@
           toast('Cần ít nhất 2 người chơi (hoặc bấm + Thêm Bot) để bắt đầu!');
           return;
         }
+        if (activeRoom && activeRoom.code) {
+          saveRoomsList(loadSavedRooms().filter(r => r.code !== activeRoom.code));
+          lobbyDir.removeRoom(activeRoom.code);
+        }
+        clearInterval(lobbyHeartbeatTimer);
         if (netP2P.isHost && netP2P.status === 'open') {
           netP2P.broadcast({ type: 'START_MATCH', members });
         }
