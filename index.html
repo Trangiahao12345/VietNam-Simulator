@@ -3011,6 +3011,79 @@
   const ACCOUNTS_KEY = 'co_ty_phu_accounts_v1';
   const ROOMS_KEY = 'co_ty_phu_rooms_v1';
   const ADMIN_PASS = 'admin123';
+  const FB_URL_KEY = 'co_ty_phu_fb_url_v1';
+  // Dán link Firebase Realtime Database của bạn vào đây (hoặc nhập trong nút Admin):
+  // Ví dụ: https://ten-project-default-rtdb.asia-southeast1.firebasedatabase.app
+  const DEFAULT_FIREBASE_DB_URL = '';
+
+  const cloudDB = {
+    getUrl() {
+      try {
+        const saved = (localStorage.getItem(FB_URL_KEY) || '').trim();
+        return (saved || DEFAULT_FIREBASE_DB_URL).replace(/\/+$/, '');
+      } catch (_) { return DEFAULT_FIREBASE_DB_URL.replace(/\/+$/, ''); }
+    },
+    setUrl(u) {
+      const clean = String(u || '').trim().replace(/\/+$/, '');
+      try {
+        if (clean) localStorage.setItem(FB_URL_KEY, clean);
+        else localStorage.removeItem(FB_URL_KEY);
+      } catch (_) {}
+      return clean;
+    },
+    enabled() {
+      const u = this.getUrl();
+      return u.startsWith('https://') && u.includes('firebase');
+    },
+    async saveAccount(acc) {
+      if (!this.enabled() || !acc || !acc.username) return false;
+      try {
+        const res = await fetch(`${this.getUrl()}/accounts/${encodeURIComponent(acc.username)}.json`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(acc)
+        });
+        return res.ok;
+      } catch (_) { return false; }
+    },
+    async loadAccount(username) {
+      if (!this.enabled() || !username) return null;
+      try {
+        const res = await fetch(`${this.getUrl()}/accounts/${encodeURIComponent(username)}.json`);
+        if (!res.ok) return null;
+        const data = await res.json();
+        return (data && typeof data === 'object' && data.username) ? data : null;
+      } catch (_) { return null; }
+    },
+    async publishRoom(summary) {
+      if (!this.enabled() || !summary || !summary.code) return false;
+      try {
+        const res = await fetch(`${this.getUrl()}/rooms/${encodeURIComponent(summary.code)}.json`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(summary)
+        });
+        return res.ok;
+      } catch (_) { return false; }
+    },
+    async removeRoom(code) {
+      if (!this.enabled() || !code) return false;
+      try {
+        await fetch(`${this.getUrl()}/rooms/${encodeURIComponent(code)}.json`, { method: 'DELETE' });
+        return true;
+      } catch (_) { return false; }
+    },
+    async listRooms() {
+      if (!this.enabled()) return [];
+      try {
+        const res = await fetch(`${this.getUrl()}/rooms.json`);
+        if (!res.ok) return [];
+        const data = await res.json();
+        if (!data || typeof data !== 'object') return [];
+        return Object.values(data).filter(r => r && r.code);
+      } catch (_) { return []; }
+    }
+  };
   const PROFILE_AVATARS = [
     { color: '#2563eb', badge: '😎', label: 'Xanh dương' },
     { color: '#dc2626', badge: '🤠', label: 'Đỏ rực' },
@@ -3040,7 +3113,8 @@
       coins: Math.max(0, Number(coins) || 0),
       matches: 0,
       wins: 0,
-      bestNetWorth: 0
+      bestNetWorth: 0,
+      history: []
     };
   }
 
@@ -3093,6 +3167,9 @@
     }
     persistAccountsDb();
     try { localStorage.setItem(PROFILE_KEY, JSON.stringify(userProfile)); } catch (_) {}
+    if (cloudDB.enabled() && userProfile && userProfile.username) {
+      cloudDB.saveAccount(userProfile);
+    }
   }
 
   function loadSavedRooms() {
@@ -3326,6 +3403,14 @@
       } catch (_) {}
       this.connectHub();
       setInterval(() => this.prune(), 8000);
+      setInterval(() => {
+        if (cloudDB.enabled()) {
+          cloudDB.listRooms().then(list => { if (list && list.length) this.merge(list); });
+        }
+      }, 6000);
+      if (cloudDB.enabled()) {
+        cloudDB.listRooms().then(list => { if (list && list.length) this.merge(list); });
+      }
     },
     prune() {
       const now = Date.now();
@@ -3367,6 +3452,7 @@
       this.roomsMap[summary.code] = summary;
       this.emit();
       try { if (this.bc) this.bc.postMessage({ type: 'UPSERT', room: summary }); } catch (_) {}
+      if (cloudDB.enabled()) cloudDB.publishRoom(summary);
       if (this.isHub) this.broadcastList();
       else if (this.hubConn && this.hubConn.open) {
         try { this.hubConn.send({ type: 'UPSERT', room: summary }); } catch (_) {}
@@ -3377,6 +3463,7 @@
       delete this.roomsMap[code];
       this.emit();
       try { if (this.bc) this.bc.postMessage({ type: 'REMOVE', code }); } catch (_) {}
+      if (cloudDB.enabled()) cloudDB.removeRoom(code);
       if (this.isHub) this.broadcastList();
       else if (this.hubConn && this.hubConn.open) {
         try { this.hubConn.send({ type: 'REMOVE', code }); } catch (_) {}
@@ -3513,15 +3600,23 @@
           toast(`Đã tạo & đăng nhập @${u}!`);
           if (onDone) onDone(); else closeModal();
         } else {
-          const acc = accountsDb.accounts[u];
-          if (!acc) { toast('Không tìm thấy tài khoản @' + u); return; }
-          if (acc.password && acc.password !== pw) { toast('Sai mật khẩu!'); return; }
-          accountsDb.currentUser = u;
-          userProfile = acc;
-          saveUserProfile();
-          sfx.money();
-          toast(`Chào mừng trở lại, ${acc.name}!`);
-          if (onDone) onDone(); else closeModal();
+          (async () => {
+            let acc = accountsDb.accounts[u] || null;
+            if (cloudDB.enabled()) {
+              const cloudAcc = await cloudDB.loadAccount(u);
+              if (cloudAcc) acc = cloudAcc;
+            }
+            if (!acc) { toast('Không tìm thấy tài khoản @' + u); return; }
+            if (acc.password && acc.password !== pw) { toast('Sai mật khẩu!'); return; }
+            if (!Array.isArray(acc.history)) acc.history = [];
+            accountsDb.accounts[u] = acc;
+            accountsDb.currentUser = u;
+            userProfile = acc;
+            saveUserProfile();
+            sfx.money();
+            toast(`Chào mừng trở lại, ${acc.name}!`);
+            if (onDone) onDone(); else closeModal();
+          })();
         }
       });
     };
@@ -3585,12 +3680,26 @@
               <button id="btnAdminLock" class="px-3 py-2.5 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-black cursor-pointer">Khóa</button>
               <button id="btnAdminGrant" class="flex-1 py-2.5 rounded-xl bg-gradient-to-b from-emerald-400 to-emerald-600 border-2 border-white shadow-[0_3px_0_#047857] text-white font-black text-sm cursor-pointer">CỘNG TIỀN MIỄN PHÍ</button>
             </div>
+            <div class="mt-3 pt-3 border-t border-amber-400/60">
+              <label class="block text-[10px] font-black uppercase text-purple-900 mb-1">🔥 Firebase Realtime DB URL (${cloudDB.enabled() ? '🟢 Đang kết nối' : '⚪ Chưa gắn'}):</label>
+              <div class="flex gap-1.5">
+                <input id="adminFbUrl" type="text" value="${cloudDB.getUrl()}" placeholder="https://xxx-default-rtdb.firebaseio.com" class="flex-1 px-2.5 py-1.5 rounded-lg border border-purple-400 bg-white text-[11px] font-bold text-slate-900" />
+                <button id="btnSaveFbUrl" class="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-[11px] font-black cursor-pointer">Lưu</button>
+              </div>
+            </div>
           </div>
         </div>
       `;
       const root = $('modalRoot');
       root.querySelector('#btnCloseAdmin').addEventListener('click', () => { if (onClose) onClose(); else closeModal(); });
       root.querySelector('#btnAdminLock').addEventListener('click', () => { adminUnlocked = false; renderAdmin(); });
+      const fbBtn = root.querySelector('#btnSaveFbUrl');
+      if (fbBtn) fbBtn.addEventListener('click', () => {
+        const saved = cloudDB.setUrl(root.querySelector('#adminFbUrl').value);
+        toast(saved ? 'Đã lưu Firebase DB! Đồng bộ Cloud đã bật.' : 'Đã xóa Firebase URL (chuyển về cục bộ).');
+        if (saved && userProfile) cloudDB.saveAccount(userProfile);
+        renderAdmin();
+      });
       root.querySelectorAll('.adm-preset').forEach(b => b.addEventListener('click', () => {
         root.querySelector('#adminAmountInput').value = b.dataset.amt;
       }));
@@ -3647,6 +3756,23 @@
               <div class="bg-white border border-amber-300 rounded-xl px-3 py-2 flex justify-between"><span>Đã chơi</span><b>${userProfile.matches}</b></div>
               <div class="bg-white border border-amber-300 rounded-xl px-3 py-2 flex justify-between"><span>Chiến thắng</span><b class="text-green-700">${userProfile.wins}</b></div>
               <div class="col-span-2 bg-purple-100/80 border border-purple-300 rounded-xl px-3 py-2 flex justify-between"><span>Tài sản cao nhất</span><b class="text-purple-800">${fmt(userProfile.bestNetWorth)}</b></div>
+            </div>
+            <div class="mb-3">
+              <div class="text-[11px] font-black uppercase text-amber-900/80 mb-1">📜 Lịch sử trận đấu gần đây (${(userProfile.history || []).length})</div>
+              <div class="max-h-28 overflow-y-auto slim-scroll space-y-1">
+                ${(userProfile.history && userProfile.history.length)
+                  ? userProfile.history.slice(0, 12).map(h => `
+                      <div class="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-white border ${h.result === 'WIN' ? 'border-emerald-400' : 'border-rose-300'} text-[11px]">
+                        <div class="min-w-0">
+                          <span class="font-black ${h.result === 'WIN' ? 'text-emerald-700' : 'text-rose-600'}">${h.result === 'WIN' ? '🏆 THẮNG' : '😢 THUA'} #${h.rank || '?'}</span>
+                          <span class="text-slate-500 font-semibold ml-1">${h.date || ''}</span>
+                        </div>
+                        <div class="font-black ${h.deltaCoins >= 0 ? 'text-emerald-700' : 'text-rose-600'} shrink-0">${h.deltaCoins >= 0 ? '+' : ''}${fmt(h.deltaCoins || 0)}</div>
+                      </div>
+                    `).join('')
+                  : '<div class="text-[11px] font-bold text-amber-800/70 bg-white/70 border border-amber-200 rounded-lg px-3 py-2 text-center">Chưa có trận nào được lưu.</div>'
+                }
+              </div>
             </div>
             <div class="flex gap-2 mb-2">
               <button id="btnSwitchAcc" class="flex-1 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 border-2 border-white text-white font-black text-xs cursor-pointer">🔄 Đổi / Lưu Acc</button>
@@ -3712,8 +3838,9 @@
               <button id="lobbyPlayBtn" class="lobby-play-btn text-xl py-4">▶ PLAY</button>
               <button id="lobbyOnlineQuick" class="w-full py-2.5 rounded-xl bg-gradient-to-b from-sky-400 to-blue-600 border-2 border-white shadow-[0_3px_0_#1e3a8a] text-white font-black text-sm cursor-pointer">🌐 Tạo / Vào Phòng Online</button>
               <div class="flex gap-2">
-                <button id="lobbyRulesBtn" class="flex-1 py-2.5 rounded-xl bg-slate-900/75 hover:bg-slate-800/90 border-2 border-amber-300/60 text-amber-200 font-extrabold text-xs cursor-pointer transition">📖 Luật chơi</button>
-                <button id="lobbyAdminBtn" class="px-4 py-2.5 rounded-xl bg-purple-900/80 hover:bg-purple-800 border-2 border-purple-400/70 text-purple-100 font-extrabold text-xs cursor-pointer transition">🛡️ Admin</button>
+                <button id="lobbyAuthBtn" class="flex-1 py-2.5 rounded-xl bg-emerald-700/90 hover:bg-emerald-600 border-2 border-emerald-300/70 text-white font-extrabold text-xs cursor-pointer transition">🔐 Đăng nhập / Tạo TK</button>
+                <button id="lobbyRulesBtn" class="px-3 py-2.5 rounded-xl bg-slate-900/75 hover:bg-slate-800/90 border-2 border-amber-300/60 text-amber-200 font-extrabold text-xs cursor-pointer transition">📖</button>
+                <button id="lobbyAdminBtn" class="px-3 py-2.5 rounded-xl bg-purple-900/80 hover:bg-purple-800 border-2 border-purple-400/70 text-purple-100 font-extrabold text-xs cursor-pointer transition">🛡️</button>
               </div>
             </div>
           </div>
@@ -3927,6 +4054,8 @@
       if (profBtn) profBtn.addEventListener('click', () => { sfx.unlock(); openProfileModal(renderLobby); });
       const admBtn = root.querySelector('#lobbyAdminBtn');
       if (admBtn) admBtn.addEventListener('click', () => { sfx.unlock(); openAdminModal(renderLobby); });
+      const authBtn = root.querySelector('#lobbyAuthBtn');
+      if (authBtn) authBtn.addEventListener('click', () => { sfx.unlock(); openAuthModal(renderLobby); });
       const rulesBtn = root.querySelector('#lobbyRulesBtn');
       if (rulesBtn) rulesBtn.addEventListener('click', () => { openRulesModal(); });
       const backBtn = root.querySelector('#lobbyBackBtn');
@@ -5186,11 +5315,28 @@
       const myNw = getNetWorth(players[0]);
       if (myNw > userProfile.bestNetWorth) userProfile.bestNetWorth = myNw;
     }
+    const rankedForHist = [...players].sort((a, b) => (a.bankrupt ? 1 : 0) - (b.bankrupt ? 1 : 0) || getNetWorth(b) - getNetWorth(a));
+    const myRankIdx = rankedForHist.findIndex(x => x.id === 0);
+    const myNetW = players[0] ? getNetWorth(players[0]) : 0;
+    let deltaCoins = 0;
     if (winner.id === 0) {
       userProfile.wins++;
-      userProfile.coins += 25000;
+      deltaCoins = 25000;
+      userProfile.coins += deltaCoins;
       toast('🏆 Thưởng chiến thắng: +25.000M vào ví sảnh chờ!');
     }
+    if (!Array.isArray(userProfile.history)) userProfile.history = [];
+    const nowStr = new Date().toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' });
+    userProfile.history.unshift({
+      date: nowStr,
+      mode: gameMode || 'classic',
+      rank: myRankIdx >= 0 ? myRankIdx + 1 : rankedForHist.length,
+      netWorth: myNetW,
+      deltaCoins,
+      result: winner.id === 0 ? 'WIN' : 'LOSE',
+      reason
+    });
+    if (userProfile.history.length > 30) userProfile.history = userProfile.history.slice(0, 30);
     saveUserProfile();
     addLog(`🏆 <b>${winner.name} CHIẾN THẮNG!</b> — ${reason}`, '#fde047');
 
