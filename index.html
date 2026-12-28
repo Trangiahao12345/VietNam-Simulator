@@ -1199,6 +1199,14 @@
       }
       if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
       this._ensureBuffers();
+      if (!this._speechUnlocked && 'speechSynthesis' in window) {
+        this._speechUnlocked = true;
+        try {
+          const u = new SpeechSynthesisUtterance(' ');
+          u.lang = 'vi-VN'; u.volume = 0; u.rate = 2;
+          window.speechSynthesis.speak(u);
+        } catch (_) {}
+      }
     }
     tone(freq, dur = 0.1, type = 'sine', vol = 0.12, slide = null) {
       if (this.muted || !this.ctx) return;
@@ -1384,15 +1392,27 @@
   }
 
   let toastTimer = null;
-  function speakCue(text) {
+  function speakCue(text, fromRemote = false) {
     try {
-      if (sfx.muted || !('speechSynthesis' in window)) return;
-      window.speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(text);
-      u.lang = 'vi-VN';
-      u.rate = 1.08;
-      u.volume = 0.72;
-      window.speechSynthesis.speak(u);
+      if (!fromRemote && typeof netP2P !== 'undefined' && netP2P.isOnlineMatch && netP2P.isHost) {
+        netP2P.broadcast({ type: 'SPEAK_CUE', text });
+      }
+      if (sfx.muted || !('speechSynthesis' in window) || !text) return;
+      const synth = window.speechSynthesis;
+      if (synth.speaking || synth.pending) synth.cancel();
+      const doSpeak = () => {
+        try {
+          const u = new SpeechSynthesisUtterance(String(text));
+          u.lang = 'vi-VN';
+          u.rate = 1.04;
+          u.volume = 0.9;
+          const voices = synth.getVoices ? synth.getVoices() : [];
+          const viVoice = voices.find(v => v.lang && v.lang.toLowerCase().startsWith('vi'));
+          if (viVoice) u.voice = viVoice;
+          synth.speak(u);
+        } catch (_) {}
+      };
+      setTimeout(doSpeak, 45);
     } catch (_) {}
   }
 
@@ -2063,7 +2083,7 @@
 
     if (level === 1) {
       // Cozy detailed cottage (Nhà phố)
-      const base = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.08, 0.62), trimMat);
+      const base = new THREE.Mesh(new THREE.BoxGeometry(0.74, 0.10, 0.68), roofMat);
       base.position.y = 0.04;
       const body = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.42, 0.50), wallMat);
       body.position.y = 0.29; body.castShadow = true;
@@ -2083,7 +2103,7 @@
       g.add(base, body, roof, chimney, door, bush);
     } else if (level === 2) {
       // Modern dual-block apartment with balconies & lit windows (Chung cư)
-      const plinth = new THREE.Mesh(new THREE.BoxGeometry(0.96, 0.08, 0.64), trimMat);
+      const plinth = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.11, 0.68), roofMat);
       plinth.position.y = 0.04;
       g.add(plinth);
       [-0.24, 0.24].forEach((ox, idx) => {
@@ -2136,7 +2156,7 @@
       g.add(spire, beacon);
     } else if (level === 4) {
       const lmStyle = CITY_LANDMARK_STYLE[tileId] || 'spire';
-      const redRoof = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.3, metalness: 0.2 });
+      const redRoof = roofMat;
       const ivory = new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.5 });
       if (lmStyle === 'pagoda') {
         // Multi-tiered Vietnamese Red-Gold Pagoda (Tháp cổ nhiều tầng)
@@ -3396,53 +3416,71 @@
         closeModal();
         this.sendToHost({ type: 'CLIENT_DECISION', clientId: myClientId, decision });
       };
-      if (payload.kind === 'buy_empty') {
+      if (payload.kind === 'buy_empty' || payload.kind === 'upgrade_own') {
+        const isUp = payload.kind === 'upgrade_own';
         const opts = payload.options || [];
-        $('modalRoot').innerHTML = `
-          <div class="modal-backdrop"><div class="prop-modal-card" style="max-width:420px;">
-            <div class="prop-header">
-              <div class="prop-pin">🏠</div>
-              <div class="prop-title">${payload.tileName}</div>
-              <button id="rcSkip" class="prop-close">✕</button>
-            </div>
-            <div class="text-xs font-bold text-amber-950 mb-2">Chọn cấp muốn mua/xây ngay:</div>
-            <div class="grid grid-cols-1 gap-2">
-              ${opts.map(o => `
-                <button data-lv="${o.level}" class="rc-opt flex items-center justify-between px-3 py-2 rounded-xl bg-white hover:bg-amber-50 border-2 border-amber-400 text-xs font-black text-amber-950 cursor-pointer">
-                  <span>${o.label}</span>
-                  <span class="px-2 py-0.5 rounded-lg bg-amber-400 text-amber-950">${fmt(o.cost)}</span>
+        if (!opts.length) { sendDec({ action: 'skip' }); return; }
+        let selLv = opts[opts.length - 1].level;
+        const tierIcons = ['🚩', '🏠', '🏘️', '🏨', '🏰'];
+        const tObj = tiles[payload.tileId];
+        const renderClientProp = () => {
+          const chosen = opts.find(o => o.level === selLv) || opts[0];
+          selLv = chosen.level;
+          const estRent = tObj && tObj.type === 'city'
+            ? Math.round(tObj.price * RENT_MULT[selLv] * (tObj.id === festivalTileId ? 2 : 1))
+            : (tObj ? Math.round(tObj.price * 0.45) : 0);
+          const cardsList = isUp
+            ? (payload.canBuildVilla ? [1, 2, 3, 4] : [0, 1, 2, 3])
+            : (tObj && tObj.type === 'tourism' ? [0] : [0, 1, 2, 3]);
+          $('modalRoot').innerHTML = `
+            <div class="modal-backdrop"><div class="prop-modal-card">
+              <div class="prop-header">
+                <div class="prop-pin">${isUp ? '🏗️' : '📍'}</div>
+                <div class="prop-title">${payload.tileName}</div>
+                <button id="rcSkip" class="prop-close" title="Bỏ qua">✕</button>
+              </div>
+              <div class="prop-cards" style="grid-template-columns: repeat(${cardsList.length}, minmax(0, 1fr));">
+                ${cardsList.map(lv => {
+                  const opt = opts.find(o => o.level === lv);
+                  const alreadyOwned = isUp && tObj && lv <= tObj.level;
+                  const locked = !alreadyOwned && !opt;
+                  const selected = !alreadyOwned && !locked && lv <= selLv;
+                  const priceDisp = alreadyOwned ? 'Đã sở hữu' : (opt ? fmt(opt.cost) : 'Khóa');
+                  return `
+                    <div data-lv="${lv}" class="prop-tier-card ${alreadyOwned ? 'owned' : locked ? 'locked' : selected ? 'selected' : ''}">
+                      <div class="prop-tier-head">${LEVEL_NAMES[lv]}</div>
+                      <div class="prop-tier-body">
+                        <div class="text-3xl">${tierIcons[lv] || '🏠'}</div>
+                        ${selected ? '<div class="prop-check">✓</div>' : ''}
+                      </div>
+                      <div class="prop-tier-foot">${priceDisp}</div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+              <div class="prop-bottom">
+                <div class="prop-stats">
+                  <div class="prop-stat-row"><span>Phí Xây Dựng</span><span>➜ ${fmt(chosen.cost)}</span></div>
+                  <div class="prop-stat-row highlight"><span>Phí Tham Quan</span><span>➜ ${fmt(estRent)}</span></div>
+                </div>
+                <button id="rcConfirm" class="prop-buy-btn">
+                  <span class="prop-buy-label">${isUp ? 'Nâng cấp' : 'Mua'}</span>
+                  <span class="prop-buy-amt">💵 ${fmt(chosen.cost)}</span>
                 </button>
-              `).join('')}
-            </div>
-          </div></div>`;
-        const c = $('modalRoot').firstElementChild?.firstElementChild;
-        if (c) {
+              </div>
+            </div></div>`;
+          const c = $('modalRoot').firstElementChild?.firstElementChild;
+          if (!c) return;
           c.querySelector('#rcSkip').addEventListener('click', () => sendDec({ action: 'skip' }));
-          c.querySelectorAll('.rc-opt').forEach(b => b.addEventListener('click', () => sendDec({ action: 'buy', level: Number(b.dataset.lv) })));
-        }
-      } else if (payload.kind === 'upgrade_own') {
-        const opts = payload.options || [];
-        $('modalRoot').innerHTML = `
-          <div class="modal-backdrop"><div class="prop-modal-card" style="max-width:420px;">
-            <div class="prop-header">
-              <div class="prop-pin">🏗️</div>
-              <div class="prop-title">Nâng cấp ${payload.tileName}</div>
-              <button id="rcSkip" class="prop-close">✕</button>
-            </div>
-            <div class="grid grid-cols-1 gap-2">
-              ${opts.map(o => `
-                <button data-lv="${o.level}" class="rc-opt flex items-center justify-between px-3 py-2 rounded-xl bg-white hover:bg-amber-50 border-2 border-emerald-500 text-xs font-black text-amber-950 cursor-pointer">
-                  <span>${o.label}</span>
-                  <span class="px-2 py-0.5 rounded-lg bg-emerald-500 text-white">${fmt(o.cost)}</span>
-                </button>
-              `).join('')}
-            </div>
-          </div></div>`;
-        const c = $('modalRoot').firstElementChild?.firstElementChild;
-        if (c) {
-          c.querySelector('#rcSkip').addEventListener('click', () => sendDec({ action: 'skip' }));
-          c.querySelectorAll('.rc-opt').forEach(b => b.addEventListener('click', () => sendDec({ action: 'upgrade', level: Number(b.dataset.lv) })));
-        }
+          c.querySelectorAll('.prop-tier-card').forEach(el => el.addEventListener('click', () => {
+            const lv = Number(el.dataset.lv);
+            if (opts.some(o => o.level === lv)) { selLv = lv; renderClientProp(); }
+          }));
+          c.querySelector('#rcConfirm').addEventListener('click', () => {
+            sendDec({ action: isUp ? 'upgrade' : 'buy', level: selLv });
+          });
+        };
+        renderClientProp();
       } else if (payload.kind === 'buyout') {
         $('modalRoot').innerHTML = `
           <div class="modal-backdrop"><div class="prop-modal-card" style="max-width:400px;">
@@ -3649,6 +3687,8 @@
               }
             } else if (data.type === 'CLIENT_DECISION' && this.isHost && this.isOnlineMatch) {
               this.resolveRemoteDecision(data.clientId, data.decision);
+            } else if (data.type === 'CLIENT_ORDER_PICK' && this.isHost && this.isOnlineMatch) {
+              if (typeof window._hostOrderPick === 'function') window._hostOrderPick(data.clientId, data.cardIdx);
             } else if (data.type === 'CLIENT_TILE_PICK' && this.isHost && this.isOnlineMatch) {
               const actingP = players[currentPlayerIdx];
               if (actingP && actingP.clientId && actingP.clientId === data.clientId) {
@@ -3784,6 +3824,33 @@
               this.myPlayerId = myIdx >= 0 ? myIdx : 1;
               closeModal();
               initMatch('online', mems);
+            } else if (data.type === 'DICE_ROLL') {
+              const target = data.target || [1, 1];
+              const dur = data.dur || 1000;
+              lastDice = target;
+              if (hasThree && diceMeshes.length === 2) {
+                diceAnimState = { active: true, start: performance.now(), dur, target, landed: false };
+              }
+              const d1El = $('die1_2d'), d2El = $('die2_2d');
+              if (d1El) d1El.classList.add('rolling');
+              if (d2El) d2El.classList.add('rolling');
+              const rattle = setInterval(() => sfx.dice(), 130);
+              setTimeout(() => {
+                clearInterval(rattle);
+                if (d1El) { d1El.classList.remove('rolling'); renderDie2D(d1El, target[0]); }
+                if (d2El) { d2El.classList.remove('rolling'); renderDie2D(d2El, target[1]); }
+                const sumVal = target[0] + target[1];
+                const isDouble = target[0] === target[1];
+                const pTag = data.usedParity ? ` [${data.usedParity === 'odd' ? 'LẺ' : 'CHẴN'}]` : '';
+                if ($('diceSumLabel')) {
+                  $('diceSumLabel').className = '';
+                  $('diceSumLabel').innerHTML = `<div class="flex flex-col items-center"><div class="dice-num-badge ${isDouble ? 'is-double' : ''}">${sumVal}${isDouble ? '<div class="text-[10px] font-black tracking-wider text-red-700 leading-none mt-0.5">ĐÔI!</div>' : ''}</div>${pTag ? `<div class="skill-ribbon">Kỹ Năng Nhân Vật • Đổ Chính Xác ${pTag.trim()}</div>` : ''}</div>`;
+                }
+              }, dur);
+            } else if (data.type === 'SPEAK_CUE') {
+              speakCue(data.text, true);
+            } else if (data.type === 'ORDER_STATE') {
+              renderSyncedOrderModal(data.order);
             } else if (data.type === 'ORDER_DONE') {
               closeModal();
               if (typeof data.firstPlayerIdx === 'number') currentPlayerIdx = data.firstPlayerIdx;
@@ -4727,14 +4794,21 @@
     if ($('eventLog')) $('eventLog').innerHTML = '';
 
     if (Array.isArray(customMembers) && customMembers.length >= 2) {
+      const usedColors = new Set();
+      const fallbackPalette = ['#2563eb', '#dc2626', '#16a34a', '#7c3aed'];
       players = customMembers.map((m, i) => {
         const pre = PLAYER_PRESETS[i % PLAYER_PRESETS.length];
         const av = m.isBot ? { color: pre.color, badge: '🤖' } : (PROFILE_AVATARS[m.avatarIdx] || PROFILE_AVATARS[i % 4]);
+        let col = m.isBot ? pre.color : av.color;
+        if (usedColors.has(col)) {
+          col = fallbackPalette.find(c => !usedColors.has(c)) || pre.color;
+        }
+        usedColors.add(col);
         return {
           id: i,
           clientId: m.clientId || null,
           name: m.name || (m.isBot ? `Bot ${i}` : `Người chơi ${i + 1}`),
-          color: m.isBot ? pre.color : av.color,
+          color: col,
           badge: m.isBot ? '🤖' : av.badge,
           isBot: !!m.isBot,
           pos: 0, money: 5000, inJail: false, jailTurns: 0,
@@ -4767,14 +4841,82 @@
     openTurnOrderCardModal();
   }
 
+  function renderSyncedOrderModal(ord) {
+    if (!ord) return;
+    const n = ord.ranks.length;
+    const myTurnToPick = !ord.finished && (!netP2P.isOnlineMatch || ord.pickStep === netP2P.myPlayerId);
+    const curPicker = players[ord.pickStep];
+    const subText = ord.finished
+      ? `🎉 <b>${players[ord.firstPlayerIdx]?.name || ''}</b> rút được lá <b>SỐ 1</b> — Đi trước!`
+      : myTurnToPick
+        ? `👉 Lượt của <b>${curPicker?.name || 'Bạn'}</b> — Chạm chọn 1 thẻ bài bất kì!`
+        : `⏳ Đang chờ <b>${curPicker?.name || 'người chơi'}</b> chọn thẻ bài...`;
+    $('modalRoot').innerHTML = `
+      <div class="modal-backdrop">
+        <div class="prop-modal-card" style="max-width: 490px;">
+          <div class="prop-header" style="justify-content:center; gap:10px;">
+            <div class="prop-pin">🃏</div>
+            <div class="prop-title">Chọn người chơi đi đầu tiên</div>
+          </div>
+          <p class="text-xs sm:text-sm font-bold text-center text-amber-950 bg-amber-100/90 border border-amber-400/70 rounded-xl px-3 py-2 mb-3">${subText}</p>
+          <div class="grid gap-2.5 mb-3" style="grid-template-columns: repeat(${n}, 1fr);">
+            ${ord.ranks.map((rk, ci) => {
+              const ownerId = ord.cardOwnerIds[ci];
+              const owner = ownerId !== null ? players[ownerId] : null;
+              const isFlipped = owner !== null;
+              const isFirst = rk === 1 && isFlipped;
+              return `
+                <div data-ci="${ci}" class="order-card-wrap ${isFlipped ? 'flipped picked' : ''}" style="${!isFlipped && !myTurnToPick ? 'opacity:0.7;cursor:default;' : ''}">
+                  <div class="order-card-inner">
+                    <div class="order-card-face order-card-back">
+                      <div class="order-card-ribbon">★ CƠ HỘI ★</div>
+                      <div class="text-4xl font-black drop-shadow">?</div>
+                    </div>
+                    <div class="order-card-face order-card-front ${isFirst ? 'first' : ''}">
+                      <div class="text-[10px] font-black uppercase tracking-wide ${isFirst ? 'text-green-800' : 'text-amber-800'}">${isFirst ? 'ĐI TRƯỚC!' : `Lượt ${rk}`}</div>
+                      <div class="text-3xl font-black my-0.5 leading-none">#${rk}</div>
+                      <div class="mt-1 px-2 py-0.5 rounded-full text-[10px] font-black text-white truncate max-w-full" style="background:${owner ? owner.color : '#64748b'}">${owner ? owner.name : ''}</div>
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+          ${ord.finished && (!netP2P.isOnlineMatch || netP2P.isHost)
+            ? `<button id="btnEnterMatch" class="lobby-play-btn py-2.5 text-base">BẮT ĐẦU (${players[ord.firstPlayerIdx]?.name || ''} ĐỔ TRƯỚC)</button>`
+            : ord.finished ? `<div class="text-center text-xs font-black text-amber-900">🚀 Đang vào ván...</div>` : ''}
+        </div>
+      </div>
+    `;
+    const root = $('modalRoot');
+    if (ord.finished) {
+      const btn = root.querySelector('#btnEnterMatch');
+      if (btn && typeof window._startFromOrder === 'function') btn.addEventListener('click', window._startFromOrder);
+      return;
+    }
+    if (myTurnToPick) {
+      root.querySelectorAll('.order-card-wrap').forEach(el => {
+        el.addEventListener('click', () => {
+          const ci = Number(el.dataset.ci);
+          if (ord.cardOwnerIds[ci] !== null) return;
+          sfx.unlock();
+          if (netP2P.isOnlineMatch && !netP2P.isHost) {
+            netP2P.sendToHost({ type: 'CLIENT_ORDER_PICK', clientId: myClientId, cardIdx: ci });
+          } else if (typeof window._hostOrderPick === 'function') {
+            window._hostOrderPick(myClientId, ci);
+          }
+        });
+      });
+    }
+  }
+
   function openTurnOrderCardModal() {
     if (netP2P.isOnlineMatch && !netP2P.isHost) {
       $('modalRoot').innerHTML = `
         <div class="modal-backdrop">
           <div class="prop-modal-card text-center" style="max-width:360px;">
             <div class="text-4xl mb-2">🃏</div>
-            <div class="text-base font-black text-amber-950">Đang chọn lượt đi đầu</div>
-            <div class="text-xs font-bold text-amber-800 mt-1">⏳ Chờ chủ phòng bốc thẻ bài...</div>
+            <div class="text-base font-black text-amber-950">Đang mở bàn chọn thẻ bài...</div>
           </div>
         </div>
       `;
@@ -4786,130 +4928,71 @@
       const j = Math.floor(Math.random() * (i + 1));
       [ranks[i], ranks[j]] = [ranks[j], ranks[i]];
     }
-    const cardOwners = Array(n).fill(null);
-    let pickStep = 0; // player index currently picking (0 = human in solo)
-    let firstPlayerIdx = 0;
-    let finished = false;
+    const ord = { ranks, cardOwnerIds: Array(n).fill(null), pickStep: 0, firstPlayerIdx: 0, finished: false };
 
-    const showCardScreen = () => {
-      const subText = finished
-        ? `🎉 <b>${players[firstPlayerIdx].name}</b> rút được lá <b>SỐ 1</b> — Đi trước!`
-        : `<b>${players[pickStep].name}</b> — Chọn 1 thẻ bài bất kì!`;
-      $('modalRoot').innerHTML = `
-        <div class="modal-backdrop">
-          <div class="prop-modal-card" style="max-width: 490px;">
-            <div class="prop-header" style="justify-content:center; gap:10px;">
-              <div class="prop-pin">🃏</div>
-              <div class="prop-title">Chọn người chơi đi đầu tiên</div>
-            </div>
-            <p class="text-xs sm:text-sm font-bold text-center text-amber-950 bg-amber-100/90 border border-amber-400/70 rounded-xl px-3 py-2 mb-3">${subText}</p>
-            <div class="grid gap-2.5 mb-3" style="grid-template-columns: repeat(${n}, 1fr);">
-              ${ranks.map((rk, ci) => {
-                const owner = cardOwners[ci];
-                const isFlipped = owner !== null;
-                const isFirst = rk === 1 && isFlipped;
-                return `
-                  <div data-ci="${ci}" class="order-card-wrap ${isFlipped ? 'flipped picked' : ''}">
-                    <div class="order-card-inner">
-                      <div class="order-card-face order-card-back">
-                        <div class="order-card-ribbon">★ CƠ HỘI ★</div>
-                        <div class="text-4xl font-black drop-shadow">?</div>
-                      </div>
-                      <div class="order-card-face order-card-front ${isFirst ? 'first' : ''}">
-                        <div class="text-[10px] font-black uppercase tracking-wide ${isFirst ? 'text-green-800' : 'text-amber-800'}">${isFirst ? 'ĐI TRƯỚC!' : `Lượt ${rk}`}</div>
-                        <div class="text-3xl font-black my-0.5 leading-none">#${rk}</div>
-                        <div class="mt-1 px-2 py-0.5 rounded-full text-[10px] font-black text-white truncate max-w-full" style="background:${owner ? owner.color : '#64748b'}">${owner ? owner.name : ''}</div>
-                      </div>
-                    </div>
-                  </div>
-                `;
-              }).join('')}
-            </div>
-            ${finished ? `<button id="btnEnterMatch" class="lobby-play-btn py-2.5 text-base">BẮT ĐẦU (${players[firstPlayerIdx].name} ĐỔ TRƯỚC)</button>` : ''}
-          </div>
-        </div>
-      `;
+    const syncOrder = () => {
+      renderSyncedOrderModal(ord);
+      if (netP2P.isOnlineMatch && netP2P.isHost) {
+        netP2P.broadcast({ type: 'ORDER_STATE', order: ord });
+      }
+    };
 
-      const root = $('modalRoot');
-      if (finished) {
-        const startNow = () => {
-          closeModal();
-          currentPlayerIdx = firstPlayerIdx;
-          addLog(`🃏 Rút bài chọn lượt: <b>${players[currentPlayerIdx].name}</b> đi đầu tiên!`, '#fde047');
-          speakCue(currentPlayerIdx === 0 ? 'Bắt đầu! Bạn đi đầu tiên!' : 'Bắt đầu!'); showSplash('★ X2 TIỀN • TĂNG 100% KHI BẮT ĐẦU!', 'linear-gradient(90deg, #1e3a8a, #2563eb, #1e3a8a)');
-          toast(`${players[currentPlayerIdx].name} đi đầu tiên!`);
-          phase = 'WAIT_ROLL';
-          startMatchTimer();
-          renderHUD();
-          if (netP2P.isOnlineMatch && netP2P.isHost) {
-            netP2P.broadcast({ type: 'ORDER_DONE', firstPlayerIdx: currentPlayerIdx });
-            netP2P.syncState(true);
-          }
-          startTurnTimer();
-          maybeRunBot();
-        };
-        const btn = root.querySelector('#btnEnterMatch');
-        if (btn) btn.addEventListener('click', startNow);
+    const startNow = () => {
+      if (phase !== 'ORDER_SELECT') return;
+      window._hostOrderPick = null;
+      window._startFromOrder = null;
+      closeModal();
+      currentPlayerIdx = ord.firstPlayerIdx;
+      addLog(`🃏 Rút bài chọn lượt: <b>${players[currentPlayerIdx].name}</b> đi đầu tiên!`, '#fde047');
+      speakCue(`Bắt đầu! ${players[currentPlayerIdx].name} đi đầu tiên!`);
+      showSplash('★ X2 TIỀN • TĂNG 100% KHI BẮT ĐẦU!', 'linear-gradient(90deg, #1e3a8a, #2563eb, #1e3a8a)');
+      toast(`${players[currentPlayerIdx].name} đi đầu tiên!`);
+      phase = 'WAIT_ROLL';
+      startMatchTimer();
+      renderHUD();
+      if (netP2P.isOnlineMatch && netP2P.isHost) {
+        netP2P.broadcast({ type: 'ORDER_DONE', firstPlayerIdx: currentPlayerIdx });
+        netP2P.syncState(true);
+      }
+      startTurnTimer();
+      maybeRunBot();
+    };
+    window._startFromOrder = startNow;
+
+    const advanceOrderStep = () => {
+      ord.pickStep++;
+      if (ord.pickStep >= n) {
+        ord.finished = true;
+        syncOrder();
+        setTimeout(startNow, 1800);
         return;
       }
-
-      root.querySelectorAll('.order-card-wrap').forEach(el => {
-        el.addEventListener('click', () => {
-          const ci = Number(el.dataset.ci);
-          if (cardOwners[ci] !== null || finished) return;
-          sfx.flip ? sfx.flip() : sfx.buy();
-          cardOwners[ci] = players[pickStep];
-          if (ranks[ci] === 1) firstPlayerIdx = pickStep;
-          el.classList.add('flipped', 'picked');
-          const front = el.querySelector('.order-card-front');
-          if (ranks[ci] === 1) front.classList.add('first');
-          const badge = front.querySelector('div:last-child');
-          if (badge) { badge.style.background = players[pickStep].color; badge.textContent = players[pickStep].name; }
-          const label = front.querySelector('div:first-child');
-          if (label && ranks[ci] === 1) { label.textContent = 'ĐI TRƯỚC!'; label.className = 'text-[10px] font-black uppercase tracking-wide text-green-800'; }
-
-          // Assign remaining cards to bots or next human
-          const nextUnpicked = [];
-          for (let i = 0; i < n; i++) if (cardOwners[i] === null) nextUnpicked.push(i);
-          if (players[pickStep + 1] && !players[pickStep + 1].isBot) {
-            pickStep++;
-            if (nextUnpicked.length === 1) {
-              cardOwners[nextUnpicked[0]] = players[pickStep];
-              if (ranks[nextUnpicked[0]] === 1) firstPlayerIdx = pickStep;
-              finished = true;
-              setTimeout(() => { sfx.fest ? sfx.fest() : sfx.money(); showCardScreen(); }, 650);
-            } else {
-              setTimeout(showCardScreen, 380);
-            }
-          } else {
-            // Auto-flip bots one by one
-            let botIdx = pickStep + 1;
-            nextUnpicked.forEach((bci, k) => {
-              const bp = players[botIdx++];
-              cardOwners[bci] = bp;
-              if (ranks[bci] === 1) firstPlayerIdx = bp.id;
-              setTimeout(() => {
-                const bel = $('modalRoot').querySelector(`[data-ci="${bci}"]`);
-                if (bel) {
-                  bel.classList.add('flipped', 'picked');
-                  const bf = bel.querySelector('.order-card-front');
-                  if (ranks[bci] === 1) bf.classList.add('first');
-                  const bb = bf.querySelector('div:last-child');
-                  if (bb) { bb.style.background = bp.color; bb.textContent = bp.name; }
-                  const bl = bf.querySelector('div:first-child');
-                  if (bl && ranks[bci] === 1) { bl.textContent = 'ĐI TRƯỚC!'; bl.className = 'text-[10px] font-black uppercase tracking-wide text-green-800'; }
-                }
-                if (k === nextUnpicked.length - 1) {
-                  finished = true;
-                  setTimeout(() => { sfx.fest ? sfx.fest() : sfx.money(); showCardScreen(); }, 550);
-                }
-              }, 420 * (k + 1));
-            });
-          }
-        });
-      });
+      syncOrder();
+      if (players[ord.pickStep] && players[ord.pickStep].isBot) {
+        setTimeout(() => {
+          const avail = ord.cardOwnerIds.map((v, idx) => v === null ? idx : -1).filter(idx => idx !== -1);
+          if (!avail.length || ord.finished) return;
+          const pick = avail[Math.floor(Math.random() * avail.length)];
+          ord.cardOwnerIds[pick] = ord.pickStep;
+          if (ord.ranks[pick] === 1) ord.firstPlayerIdx = ord.pickStep;
+          sfx.step();
+          advanceOrderStep();
+        }, 420);
+      }
     };
-    showCardScreen();
+
+    window._hostOrderPick = (cid, ci) => {
+      if (ord.finished || ord.cardOwnerIds[ci] !== null) return;
+      const curP = players[ord.pickStep];
+      if (!curP || curP.isBot) return;
+      if (netP2P.isOnlineMatch && curP.id !== 0 && curP.clientId && cid !== curP.clientId) return;
+      sfx.buy();
+      ord.cardOwnerIds[ci] = ord.pickStep;
+      if (ord.ranks[ci] === 1) ord.firstPlayerIdx = ord.pickStep;
+      advanceOrderStep();
+    };
+
+    syncOrder();
   }
 
   /* ==================== TILE INSPECTOR ==================== */
@@ -5042,6 +5125,9 @@
     }
     lastDice = target;
 
+    if (netP2P.isOnlineMatch && netP2P.isHost) {
+      netP2P.broadcast({ type: 'DICE_ROLL', target, dur: spd.diceMs, usedParity, playerName: p.name });
+    }
     if (hasThree && diceMeshes.length === 2) {
       diceAnimState = { active: true, start: performance.now(), dur: spd.diceMs, target, landed: false };
     }
@@ -5533,7 +5619,7 @@
         const c = getBuildCost(t, lv);
         if (p.money >= c) options.push({ level: lv, label: `Lên ${LEVEL_NAMES[lv]}`, cost: c });
       }
-      netP2P.askRemote(p, { kind: 'upgrade_own', tileId: t.id, tileName: t.name, options }, (dec) => {
+      netP2P.askRemote(p, { kind: 'upgrade_own', tileId: t.id, tileName: t.name, canBuildVilla, options }, (dec) => {
         if (dec && dec.action === 'upgrade') {
           const lv = Math.max(t.level + 1, Math.min(maxTarget, Number(dec.level) || (t.level + 1)));
           const c = getBuildCost(t, lv);
@@ -5681,8 +5767,9 @@
 
   function offerBuyoutIfPossible(p, t, owner) {
     if (t.type !== 'city') { setTimeout(endSubAction, getSpd().postTurnMs); return; }
-    if (t.level >= 4) {
-      if (!p.isBot) toast(`${t.name} đã là Biệt thự — không thể mua lại!`);
+    if (Number(t.level) >= 4) {
+      toast(`🏰 ${t.name} đã là Biểu Tượng — không thể mua lại!`);
+      addLog(`🏰 <b>${t.name}</b> là Biểu Tượng thành phố, miễn bị mua lại!`, '#f0abfc');
       setTimeout(endSubAction, getSpd().postTurnMs);
       return;
     }
