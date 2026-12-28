@@ -3112,21 +3112,30 @@
   }
 
   /* ==================== PEERJS P2P ONLINE (GITHUB PAGES READY) ==================== */
+  const P2P_ICE_CONFIG = {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun2.l.google.com:19302' },
+      { urls: 'stun:stun.cloudflare.com:3478' }
+    ]
+  };
   const netP2P = {
     peer: null,
     isHost: false,
     conns: [],
     hostConn: null,
     status: 'idle', // 'idle' | 'connecting' | 'open' | 'offline' | 'error'
+    statusText: '',
     onLobbyUpdate: null,
     peerIdFromCode(code) {
-      return 'ctyphu-v1-' + String(code || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+      return 'ctyphu-v2-' + String(code || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
     },
     destroy() {
       try { this.conns.forEach(c => c.close()); } catch (_) {}
       try { if (this.hostConn) this.hostConn.close(); } catch (_) {}
       try { if (this.peer) this.peer.destroy(); } catch (_) {}
-      this.peer = null; this.conns = []; this.hostConn = null; this.isHost = false; this.status = 'idle';
+      this.peer = null; this.conns = []; this.hostConn = null; this.isHost = false; this.status = 'idle'; this.statusText = '';
     },
     broadcast(msg) {
       this.conns.forEach(c => { try { if (c.open) c.send(msg); } catch (_) {} });
@@ -3134,18 +3143,28 @@
     hostRoom(room, onReady, onErr) {
       this.destroy();
       this.isHost = true;
-      room.members = [{ username: userProfile.username, name: userProfile.name, avatarIdx: userProfile.avatarIdx, isHost: true }];
+      room.members = [{
+        username: userProfile.username,
+        name: userProfile.name,
+        avatarIdx: userProfile.avatarIdx,
+        isHost: true,
+        isBot: false
+      }];
       if (typeof Peer === 'undefined') {
         this.status = 'offline';
+        this.statusText = '🟡 Chế độ offline (chưa tải PeerJS)';
         if (onReady) onReady('offline');
         return;
       }
       this.status = 'connecting';
+      this.statusText = '🟡 Đang mở phòng P2P Online...';
       try {
-        const peer = new Peer(this.peerIdFromCode(room.code));
+        const peer = new Peer(this.peerIdFromCode(room.code), { config: P2P_ICE_CONFIG, debug: 0 });
         this.peer = peer;
         peer.on('open', () => {
           this.status = 'open';
+          this.statusText = '🟢 P2P Online sẵn sàng — gửi mã cho bạn bè!';
+          if (this.onLobbyUpdate) this.onLobbyUpdate();
           if (onReady) onReady('open');
         });
         peer.on('connection', (conn) => {
@@ -3153,21 +3172,24 @@
           conn.on('data', (data) => {
             if (!data || typeof data !== 'object') return;
             if (data.type === 'JOIN_REQ' && activeRoom) {
-              if (activeRoom.pass && data.pass !== activeRoom.pass) {
+              if (activeRoom.pass && String(data.pass || '') !== String(activeRoom.pass)) {
                 conn.send({ type: 'JOIN_DENY', reason: 'Sai mật khẩu phòng!' });
                 return;
               }
-              if ((activeRoom.members || []).length >= activeRoom.maxPlayers) {
+              activeRoom.members = activeRoom.members || [];
+              const already = activeRoom.members.find(m => !m.isBot && m.username === data.username);
+              if (!already && activeRoom.members.length >= activeRoom.maxPlayers) {
                 conn.send({ type: 'JOIN_DENY', reason: 'Phòng đã đầy!' });
                 return;
               }
-              activeRoom.members = activeRoom.members || [];
-              if (!activeRoom.members.some(m => m.username === data.username)) {
+              if (!already) {
                 activeRoom.members.push({
-                  username: data.username,
-                  name: data.name || data.username,
-                  avatarIdx: Number(data.avatarIdx) || 0,
-                  isHost: false
+                  username: data.username || ('guest_' + Math.floor(Math.random()*999)),
+                  name: data.name || data.username || 'Khách',
+                  avatarIdx: Math.max(0, Math.min(3, Number(data.avatarIdx) || 0)),
+                  isHost: false,
+                  isBot: false,
+                  peerId: conn.peer
                 });
               }
               conn.send({ type: 'JOIN_OK', room: activeRoom });
@@ -3178,14 +3200,28 @@
           });
           conn.on('close', () => {
             this.conns = this.conns.filter(x => x !== conn);
+            if (activeRoom && Array.isArray(activeRoom.members)) {
+              const before = activeRoom.members.length;
+              activeRoom.members = activeRoom.members.filter(m => m.peerId !== conn.peer);
+              if (activeRoom.members.length !== before) {
+                this.broadcast({ type: 'ROOM_UPDATE', room: activeRoom });
+                if (this.onLobbyUpdate) this.onLobbyUpdate();
+              }
+            }
           });
         });
         peer.on('error', (err) => {
           this.status = 'error';
-          if (onErr) onErr(err);
+          const msg = err && err.type === 'unavailable-id'
+            ? 'Mã phòng đang được dùng — hãy tạo mã mới!'
+            : 'Lỗi kết nối P2P (' + (err && err.type ? err.type : 'network') + ')';
+          this.statusText = '🔴 ' + msg;
+          if (this.onLobbyUpdate) this.onLobbyUpdate();
+          if (onErr) onErr(msg);
         });
       } catch (e) {
         this.status = 'offline';
+        this.statusText = '🟡 Chế độ offline';
         if (onReady) onReady('offline');
       }
     },
@@ -3194,15 +3230,23 @@
       this.isHost = false;
       if (typeof Peer === 'undefined') {
         this.status = 'offline';
-        if (onErr) onErr('Chế độ offline — không thể kết nối P2P.');
+        if (onErr) onErr('Chế độ offline — chưa tải được PeerJS.');
         return;
       }
       this.status = 'connecting';
+      let settled = false;
+      const fail = (msg) => {
+        if (settled) return;
+        settled = true;
+        this.status = 'error';
+        if (onErr) onErr(msg);
+      };
+      const timer = setTimeout(() => fail('Hết thời gian chờ chủ phòng (kiểm tra mã phòng hoặc mạng).'), 12000);
       try {
-        const peer = new Peer();
+        const peer = new Peer(undefined, { config: P2P_ICE_CONFIG, debug: 0 });
         this.peer = peer;
         peer.on('open', () => {
-          const conn = peer.connect(this.peerIdFromCode(code));
+          const conn = peer.connect(this.peerIdFromCode(code), { reliable: true });
           this.hostConn = conn;
           conn.on('open', () => {
             conn.send({
@@ -3216,24 +3260,35 @@
           conn.on('data', (data) => {
             if (!data || typeof data !== 'object') return;
             if (data.type === 'JOIN_OK' && data.room) {
+              settled = true; clearTimeout(timer);
               this.status = 'open';
+              this.statusText = '🟢 Đã kết nối tới chủ phòng!';
               activeRoom = data.room;
               if (onOk) onOk(data.room);
             } else if (data.type === 'JOIN_DENY') {
-              if (onErr) onErr(data.reason || 'Không thể vào phòng.');
+              clearTimeout(timer);
+              fail(data.reason || 'Chủ phòng từ chối kết nối.');
             } else if (data.type === 'ROOM_UPDATE' && data.room) {
               activeRoom = data.room;
               if (this.onLobbyUpdate) this.onLobbyUpdate();
             } else if (data.type === 'START_MATCH') {
-              const mode = data.mode || 'solo4';
-              gameMode = mode; closeModal(); initMatch(mode);
+              clearTimeout(timer);
+              closeModal();
+              initMatch('online', Array.isArray(data.members) ? data.members : null);
             }
           });
-          conn.on('error', () => { if (onErr) onErr('Không tìm thấy phòng Online với mã này.'); });
+          conn.on('error', () => { clearTimeout(timer); fail('Không kết nối được tới chủ phòng.'); });
         });
-        peer.on('error', () => { if (onErr) onErr('Lỗi kết nối máy chủ P2P.'); });
+        peer.on('error', (err) => {
+          clearTimeout(timer);
+          const msg = err && err.type === 'peer-unavailable'
+            ? `Không tìm thấy phòng Online "${code}". Hãy kiểm tra chủ phòng đã mở phòng chưa!`
+            : 'Lỗi kết nối PeerJS (' + (err && err.type ? err.type : 'network') + ')';
+          fail(msg);
+        });
       } catch (e) {
-        if (onErr) onErr('Không thể khởi tạo PeerJS.');
+        clearTimeout(timer);
+        fail('Không thể khởi tạo PeerJS.');
       }
     }
   };
@@ -3608,44 +3663,57 @@
           </div>
         `;
       } else if (step === 'room_wait' && activeRoom) {
-        const modeMap = { 2: 'solo2', 3: 'solo3', 4: 'solo4' };
         const members = Array.isArray(activeRoom.members) && activeRoom.members.length
           ? activeRoom.members
-          : [{ username: userProfile.username, name: userProfile.name, avatarIdx: userProfile.avatarIdx, isHost: true }];
-        const slots = [];
-        members.forEach(m => {
-          const av = PROFILE_AVATARS[m.avatarIdx] || PROFILE_AVATARS[0];
-          slots.push({ name: `${m.name}${m.isHost ? ' (Chủ)' : ''}`, badge: av.badge, color: av.color, status: 'Đã vào phòng', isBot: false });
-        });
-        for (let i = members.length; i < activeRoom.maxPlayers; i++) {
-          slots.push({ name: `Ô trống / Bot ${i}`, badge: '🤖', color: '#64748b', status: 'Tự ghép Bot', isBot: true });
-        }
+          : [{ username: userProfile.username, name: userProfile.name, avatarIdx: userProfile.avatarIdx, isHost: true, isBot: false }];
+        activeRoom.members = members;
+        const canEditBots = netP2P.isHost || !netP2P.hostConn;
+        const emptyCount = Math.max(0, activeRoom.maxPlayers - members.length);
+        const stBadge = netP2P.statusText || (typeof Peer !== 'undefined' ? '🟢 P2P Online sẵn sàng' : '🟡 Chế độ offline');
         bodyHtml = `
           <div class="lobby-panel">
             <div class="lobby-banner">
               <div>
                 <div class="lobby-title">${activeRoom.name}</div>
-                <div class="lobby-sub">Mã: <b>${activeRoom.code}</b> • Cược: ${fmt(activeRoom.stake)}</div>
+                <div class="lobby-sub">Mã: <b>${activeRoom.code}</b> • Cược: ${fmt(activeRoom.stake)} • ${members.length}/${activeRoom.maxPlayers}</div>
               </div>
               <button id="lobbyBackBtn" class="px-3 py-1.5 rounded-xl bg-white/20 hover:bg-white/30 border border-white/40 text-white text-xs font-extrabold cursor-pointer">← Rời phòng</button>
             </div>
-            <div class="p-4 space-y-3">
+            <div class="p-4 space-y-2.5">
+              <div class="text-[11px] font-bold text-amber-950 bg-white/90 border border-amber-400/70 rounded-xl px-3 py-1.5 text-center">${stBadge}</div>
               <div class="flex items-center justify-between bg-amber-100 border-2 border-amber-400 rounded-xl px-3 py-2">
                 <span class="text-xs font-black text-amber-950">Mã phòng: <b class="text-blue-700">${activeRoom.code}</b></span>
                 <button id="btnCopyRoomCode" class="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-amber-950 text-[11px] font-black cursor-pointer">📋 Sao chép</button>
               </div>
               <div class="grid grid-cols-2 gap-2">
-                ${slots.map(s => `
-                  <div class="flex items-center gap-2 p-2.5 rounded-xl bg-white border-2 border-amber-300">
-                    <span class="w-9 h-9 rounded-xl flex items-center justify-center text-lg border-2 border-white shadow shrink-0" style="background:${s.color}">${s.badge}</span>
+                ${members.map((m, idx) => {
+                  const av = m.isBot ? { color: '#475569', badge: '🤖' } : (PROFILE_AVATARS[m.avatarIdx] || PROFILE_AVATARS[0]);
+                  return `
+                    <div class="relative flex items-center gap-2 p-2.5 rounded-xl bg-white border-2 ${m.isBot ? 'border-slate-300' : 'border-emerald-400'}">
+                      <span class="w-9 h-9 rounded-xl flex items-center justify-center text-lg border-2 border-white shadow shrink-0" style="background:${av.color}">${av.badge}</span>
+                      <div class="min-w-0 flex-1">
+                        <div class="text-[11px] font-black text-amber-950 truncate">${m.name}${m.isHost ? ' (Chủ)' : ''}</div>
+                        <div class="text-[10px] font-bold ${m.isBot ? 'text-slate-500' : 'text-emerald-700'}">${m.isBot ? 'Bot' : 'Người chơi'}</div>
+                      </div>
+                      ${(canEditBots && m.isBot) ? `<button data-rm-bot="${idx}" class="btn-rm-bot px-1.5 py-0.5 rounded-md bg-rose-100 hover:bg-rose-200 text-rose-700 text-[10px] font-black cursor-pointer" title="Xóa Bot">✕</button>` : ''}
+                    </div>
+                  `;
+                }).join('')}
+                ${Array.from({ length: emptyCount }).map(() => `
+                  <div class="flex items-center gap-2 p-2.5 rounded-xl bg-slate-100/70 border-2 border-dashed border-slate-300">
+                    <span class="w-9 h-9 rounded-xl flex items-center justify-center text-base bg-slate-200 text-slate-500 shrink-0">⏳</span>
                     <div class="min-w-0">
-                      <div class="text-[11px] font-black text-amber-950 truncate">${s.name}</div>
-                      <div class="text-[10px] font-bold text-emerald-700">Sẵn sàng</div>
+                      <div class="text-[11px] font-bold text-slate-500">Ô trống</div>
+                      <div class="text-[10px] font-semibold text-slate-400">Chờ người chơi...</div>
                     </div>
                   </div>
                 `).join('')}
               </div>
-              <button id="btnStartOnlineRoom" data-mode="${modeMap[activeRoom.maxPlayers] || 'solo4'}" class="w-full py-3 rounded-xl bg-gradient-to-b from-yellow-300 to-amber-500 border-2 border-white shadow-[0_3px_0_#a16207] text-amber-950 font-black text-base cursor-pointer">🚀 BẮT ĐẦU VÁN (${activeRoom.maxPlayers} người)</button>
+              ${canEditBots && emptyCount > 0 ? `<button id="btnAddRoomBot" class="w-full py-2 rounded-xl bg-sky-100 hover:bg-sky-200 border-2 border-sky-400 text-sky-900 font-black text-xs cursor-pointer">➕ Thêm Bot vào ô trống</button>` : ''}
+              ${canEditBots
+                ? `<button id="btnStartOnlineRoom" class="w-full py-3 rounded-xl bg-gradient-to-b from-yellow-300 to-amber-500 border-2 border-white shadow-[0_3px_0_#a16207] text-amber-950 font-black text-base cursor-pointer">🚀 BẮT ĐẦU VÁN (${members.length}/${activeRoom.maxPlayers})</button>`
+                : `<div class="text-center text-xs font-black text-amber-900 bg-amber-50 border border-amber-300 rounded-xl py-2.5">⏳ Chờ chủ phòng bắt đầu ván...</div>`
+              }
             </div>
           </div>
         `;
@@ -3695,7 +3763,7 @@
       if (rulesBtn) rulesBtn.addEventListener('click', () => { openRulesModal(); });
       const backBtn = root.querySelector('#lobbyBackBtn');
       if (backBtn) backBtn.addEventListener('click', () => {
-        if (step === 'room_wait') { activeRoom = null; step = 'online'; }
+        if (step === 'room_wait') { netP2P.destroy(); activeRoom = null; step = 'online'; }
         else if (step === 'bot' || step === 'online') step = 'mode';
         else step = 'home';
         renderLobby();
@@ -3745,13 +3813,20 @@
       if (btnJoinCode) btnJoinCode.addEventListener('click', () => {
         const code = (root.querySelector('#joinCodeIn').value || '').trim().toUpperCase();
         if (!code) { toast('Hãy nhập mã phòng!'); return; }
-        const localR = loadSavedRooms().find(x => x.code.toUpperCase() === code);
-        if (localR) { enterRoomObj(localR); return; }
-        toast(`Đang tìm phòng Online ${code}...`);
-        netP2P.onLobbyUpdate = () => { if (step === 'room_wait') renderLobby(); };
-        netP2P.joinRoom(code, '', () => {
-          sfx.buy(); toast(`Đã vào phòng Online ${code}!`); step = 'room_wait'; renderLobby();
-        }, (errMsg) => toast(errMsg || 'Không tìm thấy phòng!'));
+        if (typeof Peer !== 'undefined') {
+          toast(`Đang kết nối phòng Online ${code}...`);
+          netP2P.onLobbyUpdate = () => { if (step === 'room_wait') renderLobby(); };
+          netP2P.joinRoom(code, '', () => {
+            sfx.buy(); toast(`Đã vào phòng Online ${code}!`); step = 'room_wait'; renderLobby();
+          }, (errMsg) => {
+            const localR = loadSavedRooms().find(x => x.code.toUpperCase() === code);
+            if (localR) { toast('Không thấy P2P — mở phòng cục bộ.'); enterRoomObj(localR); }
+            else toast(errMsg || 'Không tìm thấy phòng!');
+          });
+        } else {
+          const localR = loadSavedRooms().find(x => x.code.toUpperCase() === code);
+          enterRoomObj(localR);
+        }
       });
       root.querySelectorAll('.join-saved-room').forEach(b => b.addEventListener('click', () => {
         const r = loadSavedRooms().find(x => x.code === b.dataset.rcode);
@@ -3762,11 +3837,43 @@
         try { navigator.clipboard.writeText(activeRoom.code); } catch (_) {}
         toast(`Đã sao chép mã ${activeRoom.code}!`);
       });
+      const addBotBtn = root.querySelector('#btnAddRoomBot');
+      if (addBotBtn) addBotBtn.addEventListener('click', () => {
+        if (!activeRoom) return;
+        activeRoom.members = activeRoom.members || [];
+        if (activeRoom.members.length >= activeRoom.maxPlayers) return;
+        const botNum = activeRoom.members.filter(m => m.isBot).length + 1;
+        activeRoom.members.push({
+          username: 'bot_' + Date.now() + '_' + botNum,
+          name: 'Bot ' + botNum,
+          avatarIdx: botNum % 4,
+          isHost: false,
+          isBot: true
+        });
+        if (netP2P.isHost && netP2P.status === 'open') netP2P.broadcast({ type: 'ROOM_UPDATE', room: activeRoom });
+        sfx.step();
+        renderLobby();
+      });
+      root.querySelectorAll('.btn-rm-bot').forEach(btn => btn.addEventListener('click', () => {
+        if (!activeRoom || !Array.isArray(activeRoom.members)) return;
+        const idx = Number(btn.dataset.rmBot);
+        if (activeRoom.members[idx] && activeRoom.members[idx].isBot) {
+          activeRoom.members.splice(idx, 1);
+          if (netP2P.isHost && netP2P.status === 'open') netP2P.broadcast({ type: 'ROOM_UPDATE', room: activeRoom });
+          renderLobby();
+        }
+      }));
       const startRoomBtn = root.querySelector('#btnStartOnlineRoom');
       if (startRoomBtn) startRoomBtn.addEventListener('click', () => {
-        const m = startRoomBtn.dataset.mode || 'solo4';
-        if (netP2P.isHost && netP2P.status === 'open') netP2P.broadcast({ type: 'START_MATCH', mode: m });
-        sfx.unlock(); gameMode = m; closeModal(); initMatch(m);
+        const members = (activeRoom && Array.isArray(activeRoom.members)) ? activeRoom.members : [];
+        if (members.length < 2) {
+          toast('Cần ít nhất 2 người chơi (hoặc bấm + Thêm Bot) để bắt đầu!');
+          return;
+        }
+        if (netP2P.isHost && netP2P.status === 'open') {
+          netP2P.broadcast({ type: 'START_MATCH', members });
+        }
+        sfx.unlock(); gameMode = 'online'; closeModal(); initMatch('online', members);
       });
       root.querySelectorAll('[data-mode]').forEach(b => {
         if (b.id === 'btnStartOnlineRoom') return;
@@ -3792,28 +3899,45 @@
     `, (card) => card.querySelector('#btnCloseRules').addEventListener('click', closeModal));
   }
 
-  function initMatch(mode) {
+  function initMatch(mode, customMembers = null) {
     tiles = BOARD_DEF.map(d => ({ ...d, owner: null, level: 0 }));
     festivalTileId = null; prevTileLevels = {}; prevPlayerMoney = {}; round = 1; matchSecondsLeft = 25 * 60;
     doubleStreak = 0; lastDice = [1, 1]; selectedParity = null; busy = false;
     $('chargeFill').style.width = '0%';
     if ($('eventLog')) $('eventLog').innerHTML = '';
 
-    const count = mode === 'solo4' ? 4 : mode === 'solo3' ? 3 : 2;
-    players = Array.from({ length: count }, (_, i) => {
-      const pre = PLAYER_PRESETS[i];
-      const isBot = mode === 'local2' ? false : pre.isBot;
-      const profAv = PROFILE_AVATARS[userProfile.avatarIdx] || PROFILE_AVATARS[0];
-      const name = i === 0 ? userProfile.name : (mode === 'local2' ? `Người chơi ${i + 1}` : pre.name);
-      const color = i === 0 ? profAv.color : pre.color;
-      const badge = i === 0 ? profAv.badge : pre.badge;
-      return {
-        id: i, name, color, badge, isBot,
-        pos: 0, money: 5000, inJail: false, jailTurns: 0,
-        travelReady: false, escapeCards: 0, shieldCards: 0,
-        parityCharges: 3, lapsCompleted: 0, bankrupt: false
-      };
-    });
+    if (Array.isArray(customMembers) && customMembers.length >= 2) {
+      players = customMembers.map((m, i) => {
+        const pre = PLAYER_PRESETS[i % PLAYER_PRESETS.length];
+        const av = m.isBot ? { color: pre.color, badge: '🤖' } : (PROFILE_AVATARS[m.avatarIdx] || PROFILE_AVATARS[i % 4]);
+        return {
+          id: i,
+          name: m.name || (m.isBot ? `Bot ${i}` : `Người chơi ${i + 1}`),
+          color: m.isBot ? pre.color : av.color,
+          badge: m.isBot ? '🤖' : av.badge,
+          isBot: !!m.isBot,
+          pos: 0, money: 5000, inJail: false, jailTurns: 0,
+          travelReady: false, escapeCards: 0, shieldCards: 0,
+          parityCharges: 3, lapsCompleted: 0, bankrupt: false
+        };
+      });
+    } else {
+      const count = mode === 'solo4' ? 4 : mode === 'solo3' ? 3 : 2;
+      players = Array.from({ length: count }, (_, i) => {
+        const pre = PLAYER_PRESETS[i];
+        const isBot = mode === 'local2' ? false : pre.isBot;
+        const profAv = PROFILE_AVATARS[userProfile.avatarIdx] || PROFILE_AVATARS[0];
+        const name = i === 0 ? userProfile.name : (mode === 'local2' ? `Người chơi ${i + 1}` : pre.name);
+        const color = i === 0 ? profAv.color : pre.color;
+        const badge = i === 0 ? profAv.badge : pre.badge;
+        return {
+          id: i, name, color, badge, isBot,
+          pos: 0, money: 5000, inJail: false, jailTurns: 0,
+          travelReady: false, escapeCards: 0, shieldCards: 0,
+          parityCharges: 3, lapsCompleted: 0, bankrupt: false
+        };
+      });
+    }
 
     build3DTiles();
     build3DPawns();
