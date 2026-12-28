@@ -3236,7 +3236,7 @@
       this.status = 'connecting';
       this.statusText = '🟡 Đang mở phòng P2P Online...';
       try {
-        const peer = new Peer(this.peerIdFromCode(room.code), { config: P2P_ICE_CONFIG, debug: 0 });
+        const peer = new Peer(this.peerIdFromCode(room.code), { host: '0.peerjs.com', port: 443, path: '/', secure: true, pingInterval: 5000, config: P2P_ICE_CONFIG, debug: 0 });
         this.peer = peer;
         peer.on('open', () => {
           this.status = 'open';
@@ -3288,11 +3288,21 @@
           });
         });
         peer.on('error', (err) => {
+          const eType = (err && err.type) ? err.type : 'network';
+          if (cloudDB.enabled()) {
+            this.status = 'open';
+            this.statusText = '🟢 Phòng Online đã mở (Firebase)!';
+            if (this.onLobbyUpdate) this.onLobbyUpdate();
+            if (onReady) onReady('firebase');
+            return;
+          }
           this.status = 'error';
-          const msg = err && err.type === 'unavailable-id'
+          const msg = eType === 'unavailable-id'
             ? 'Mã phòng đang được dùng — hãy tạo mã mới!'
-            : 'Lỗi kết nối P2P (' + (err && err.type ? err.type : 'network') + ')';
-          this.statusText = '🔴 ' + msg;
+            : eType === 'network'
+              ? 'Mạng chặn PeerJS — gắn link Firebase trong 🛡️ Admin để chơi Online mượt!'
+              : 'Lỗi kết nối P2P (' + eType + ')';
+          this.statusText = (eType === 'network' ? '🟡 ' : '🔴 ') + msg;
           if (this.onLobbyUpdate) this.onLobbyUpdate();
           if (onErr) onErr(msg);
         });
@@ -3320,7 +3330,7 @@
       };
       const timer = setTimeout(() => fail('Hết thời gian chờ chủ phòng (kiểm tra mã phòng hoặc mạng).'), 12000);
       try {
-        const peer = new Peer(undefined, { config: P2P_ICE_CONFIG, debug: 0 });
+        const peer = new Peer(undefined, { host: '0.peerjs.com', port: 443, path: '/', secure: true, pingInterval: 5000, config: P2P_ICE_CONFIG, debug: 0 });
         this.peer = peer;
         peer.on('open', () => {
           const conn = peer.connect(this.peerIdFromCode(code), { reliable: true });
