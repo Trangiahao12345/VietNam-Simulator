@@ -2213,7 +2213,7 @@
             <button id="btnBuyParity" class="hidden px-3 py-1 rounded-full bg-amber-500/90 hover:bg-amber-400 text-slate-950 text-xs font-black shadow-lg cursor-pointer">+Mua Chẵn/Lẻ (100K)</button>
           </div>
 
-          <div id="rollControls" class="flex flex-col items-center gap-1.5">
+          <div id="rollControls" class="hidden flex flex-col items-center gap-1.5">
           <div class="arc-gauge-wrap" id="chargeWrap">
             <svg viewBox="0 0 224 54">
               <path d="M 14 48 Q 112 2 210 48" fill="none" stroke="rgba(41,24,6,0.9)" stroke-width="18" stroke-linecap="round"/>
@@ -3031,7 +3031,19 @@
     toastTimer = setTimeout(() => { root.innerHTML = ''; }, ms);
   }
 
-  function closeModal() { if (typeof cleanupChest3DStage === 'function') cleanupChest3DStage(); if (typeof cleanupLobbyChar3DStage === 'function') cleanupLobbyChar3DStage(); $('modalRoot').innerHTML = ''; }
+  function closeModal(forceEmpty = false) {
+    if (typeof cleanupChest3DStage === 'function') cleanupChest3DStage();
+    if (typeof cleanupLobbyChar3DStage === 'function') cleanupLobbyChar3DStage();
+    $('modalRoot').innerHTML = '';
+    if (!forceEmpty && phase === 'SETUP') {
+      setTimeout(() => {
+        if (phase === 'SETUP' && $('modalRoot') && !$('modalRoot').innerHTML.trim()) {
+          if (typeof window._renderLobbyFn === 'function') window._renderLobbyFn();
+          else if (typeof openSetupModal === 'function') openSetupModal();
+        }
+      }, 0);
+    }
+  }
   function showModal(html, onMount) {
     $('modalRoot').innerHTML = `<div class="modal-backdrop"><div class="modal-card">${html}</div></div>`;
     if (onMount) onMount($('modalRoot').firstElementChild?.firstElementChild);
@@ -7849,15 +7861,18 @@
     layer.innerHTML = '';
     const cornerClasses = ['corner-br', 'corner-tl', 'corner-tr', 'corner-bl'];
     const rankColors = ['#dc2626', '#2563eb', '#0891b2', '#7c3aed'];
+    const localMeId = netP2P.isOnlineMatch ? netP2P.myPlayerId : 0;
     players.forEach((p, idx) => {
       const active = p.id === currentPlayerIdx && phase !== 'GAME_OVER';
+      const isMe = (p.id === localMeId);
+      const relSlot = players.length > 0 ? ((idx - localMeId + players.length) % players.length) : idx;
       const pairs = getCompletedColorPairs(p.id);
       const tour = getTourismCount(p.id);
       const nw = getNetWorth(p);
       const card = document.createElement('div');
-      card.className = `corner-hud ${cornerClasses[idx % 4]}${active ? ' active' : ''}${p.bankrupt ? ' bankrupt' : ''}`;
+      card.className = `corner-hud ${cornerClasses[relSlot % 4]}${active ? ' active' : ''}${p.bankrupt ? ' bankrupt' : ''}`;
       card.title = 'Chạm để xem thông tin nhân vật';
-      card.innerHTML = `${p.id === 0 ? '<div class="you-here-tag" style="font-size:9px;padding:1px 6px;top:-16px;">Bạn ▾</div>' : ''}
+      card.innerHTML = `${isMe ? '<div class="you-here-tag" style="font-size:9px;padding:1px 6px;top:-16px;">Bạn ▾</div>' : ''}
         <div class="flex items-center gap-1.5">
           <div class="w-7 h-7 rounded-lg flex items-center justify-center text-sm shrink-0 border border-white/80 shadow" style="background:${p.color}">${p.badge}</div>
           <div class="min-w-0 flex-1 leading-tight">
@@ -9912,6 +9927,32 @@
             c.querySelector('#rcUiDodgeYes').addEventListener('click', () => sendDec({ action: 'dodge' }));
             c.querySelector('#rcUiDodgeNo').addEventListener('click', () => sendDec({ action: 'stay' }));
           });
+      } else if (payload.kind === 'shield') {
+        $('modalRoot').innerHTML = `
+          <div class="modal-backdrop">
+            <div class="prop-modal-card" style="max-width:390px;">
+              <div class="prop-header">
+                <div class="prop-pin">😇</div>
+                <div class="prop-title">Thiên Thần</div>
+              </div>
+              <div class="flex items-center gap-3 bg-white/95 border-2 border-amber-500/50 rounded-2xl p-3 mb-3">
+                <div class="w-14 h-14 rounded-2xl bg-sky-100 border-2 border-sky-400 flex items-center justify-center text-3xl shrink-0">🛡️</div>
+                <div class="text-xs font-bold text-amber-950">
+                  <div>Phí: <b class="text-red-600">${fmt(payload.rent || 0)}</b></div>
+                  <div class="mt-0.5 text-amber-800">Sử dụng thẻ để miễn toàn bộ phí tham quan tại <b>${payload.tileName}</b>!</div>
+                </div>
+              </div>
+              <div class="flex gap-2.5">
+                <button id="rcSkipAngel" class="angel-skip-btn">Bỏ qua</button>
+                <button id="rcUseAngel" class="angel-use-btn">Sử dụng thẻ</button>
+              </div>
+            </div>
+          </div>`;
+        const c = $('modalRoot').firstElementChild?.firstElementChild;
+        if (c) {
+          c.querySelector('#rcSkipAngel').addEventListener('click', () => sendDec({ action: 'skip' }));
+          c.querySelector('#rcUseAngel').addEventListener('click', () => sendDec({ action: 'use' }));
+        }
       }
     },
     syncState(force = false) {
@@ -9923,7 +9964,9 @@
           state: {
             tiles: tiles.map(t => ({ id: t.id, owner: t.owner, level: t.level })),
             players: players.map(pl => ({
-              id: pl.id, name: pl.name, color: pl.color, badge: pl.badge, isBot: pl.isBot,
+              id: pl.id, clientId: pl.clientId || null, name: pl.name, color: pl.color, badge: pl.badge, isBot: pl.isBot,
+              diceSkinId: pl.diceSkinId || 'classic', charGender: pl.charGender || 'male', charSkinId: pl.charSkinId || 'default',
+              charFaceId: pl.charFaceId || 'default', effectId: pl.effectId || 'none',
               pos: pl.pos, money: pl.money, inJail: pl.inJail, jailTurns: pl.jailTurns,
               travelReady: pl.travelReady, escapeCards: pl.escapeCards, shieldCards: pl.shieldCards, discountCards: pl.discountCards || 0, defenseShields: pl.defenseShields || 0,
               parityCharges: pl.parityCharges, lapsCompleted: pl.lapsCompleted, bankrupt: pl.bankrupt
@@ -9961,15 +10004,27 @@
           tiles[rt.id].level = rt.level;
         }
       });
-      players = s.players;
+      // Merge player fields so cosmetics, effectId, clientId are never wiped
+      players = s.players.map((rp, idx) => ({ ...(players[idx] || {}), ...rp }));
       currentPlayerIdx = s.currentPlayerIdx;
       round = s.round;
       festivalTileId = s.festivalTileId;
       if (Array.isArray(s.bonusTileIds)) bonusTileIds = s.bonusTileIds;
       blackoutTileId = typeof s.blackoutTileId === 'number' ? s.blackoutTileId : null;
       blackoutTurns = Number(s.blackoutTurns) || 0;
-      phase = s.phase;
-      if (phase === 'WAIT_ROLL') busy = false;
+      // Never regress client back into ORDER_SELECT once match has already left ORDER_SELECT
+      if (!(phase !== 'ORDER_SELECT' && s.phase === 'ORDER_SELECT')) {
+        phase = s.phase;
+      }
+      const isInteractivePhase = (
+        phase === 'WAIT_ROLL' ||
+        phase === 'GO_UPGRADE_SELECT' ||
+        phase === 'FESTIVAL_SELECT' ||
+        phase === 'TRAVEL_SELECT' ||
+        (typeof isChanceSelectPhase === 'function' && isChanceSelectPhase(phase))
+      );
+      if (isInteractivePhase) busy = false;
+      else if (phase === 'INTRO_CINEMATIC' || phase === 'MOVING') busy = true;
       if (Array.isArray(s.lastDice)) lastDice = s.lastDice;
       if (typeof s.matchSecondsLeft === 'number') matchSecondsLeft = s.matchSecondsLeft;
       pendingExtraRoll = !!s.pendingExtraRoll;
@@ -9978,11 +10033,14 @@
       if (wasOrder && phase !== 'ORDER_SELECT') {
         closeModal();
         startMatchTimer();
-        toast(`${players[currentPlayerIdx] ? players[currentPlayerIdx].name : 'Chủ phòng'} đi đầu tiên!`);
+        if (phase === 'WAIT_ROLL') toast(`${players[currentPlayerIdx] ? players[currentPlayerIdx].name : 'Chủ phòng'} đi đầu tiên!`);
       }
       players.forEach((pl, idx) => {
         if (pl && typeof oldPositions[idx] === 'number' && oldPositions[idx] !== pl.pos) {
-          if (typeof triggerPawnHop === 'function') triggerPawnHop(idx, pl.pos, 240);
+          const pm = pawnMeshes[idx];
+          if (pl.effectId !== 'fx_ui' && (!pm || !pm.hopping)) {
+            if (typeof triggerPawnHop === 'function') triggerPawnHop(idx, pl.pos, 240);
+          }
         }
       });
       if (typeof renderHUD === 'function') renderHUD(true);
@@ -9990,11 +10048,17 @@
     hostRoom(room, onReady, onErr) {
       this.destroy();
       this.isHost = true;
+      ensureProfileShopFields(userProfile);
       room.members = [{
         clientId: myClientId,
         username: userProfile.username,
         name: userProfile.name,
         avatarIdx: userProfile.avatarIdx,
+        diceSkinId: userProfile.equippedDice || 'classic',
+        charGender: userProfile.defaultCharGender || 'male',
+        charSkinId: userProfile.equippedChar || 'default',
+        charFaceId: userProfile.charFaceId || 'default',
+        effectId: userProfile.equippedEffect || 'none',
         isHost: true,
         isBot: false
       }];
@@ -10036,6 +10100,10 @@
                 already.name = data.name || already.name;
                 already.avatarIdx = Math.max(0, Math.min(3, Number(data.avatarIdx) || 0));
                 if (data.diceSkinId) already.diceSkinId = data.diceSkinId;
+                if (data.charGender) already.charGender = data.charGender;
+                if (data.charSkinId) already.charSkinId = data.charSkinId;
+                if (data.charFaceId) already.charFaceId = data.charFaceId;
+                if (data.effectId) already.effectId = data.effectId;
               } else {
                 activeRoom.members.push({
                   clientId: cid,
@@ -10178,6 +10246,7 @@
           const conn = peer.connect(this.peerIdFromCode(code), { reliable: true });
           this.hostConn = conn;
           conn.on('open', () => {
+            ensureProfileShopFields(userProfile);
             conn.send({
               type: 'JOIN_REQ',
               pass: pass || '',
@@ -10185,7 +10254,11 @@
               username: userProfile.username,
               name: userProfile.name,
               avatarIdx: userProfile.avatarIdx,
-              diceSkinId: userProfile.equippedDice || 'classic'
+              diceSkinId: userProfile.equippedDice || 'classic',
+              charGender: userProfile.defaultCharGender || 'male',
+              charSkinId: userProfile.equippedChar || 'default',
+              charFaceId: userProfile.charFaceId || 'default',
+              effectId: userProfile.equippedEffect || 'none'
             });
           });
           conn.on('data', (data) => {
@@ -10250,6 +10323,7 @@
               activeArenaTierId = tier.id;
               saveUserProfile();
               if (actualDeduct > 0) toast(`💸 Đã đặt cược ${fmt(actualDeduct)} vào ${tier.name}!`);
+              window._latestOrderState = null;
               closeModal();
               initMatch('online', mems, data.difficulty || 'classic');
             } else if (data.type === 'DICE_ROLL') {
@@ -10279,6 +10353,7 @@
             } else if (data.type === 'SPEAK_CUE') {
               speakCue(data.text, true);
             } else if (data.type === 'ORDER_STATE') {
+              window._latestOrderState = data.order;
               renderSyncedOrderModal(data.order);
             } else if (data.type === 'ORDER_DONE') {
               closeModal();
@@ -15732,6 +15807,14 @@
         clearInterval(lobbyHeartbeatTimer);
         const tier = getArenaTier(currentArenaId);
         if (!tryDeductArenaBet(tier.id)) return;
+        ensureProfileShopFields(userProfile);
+        if (members[0] && members[0].isHost) {
+          members[0].diceSkinId = userProfile.equippedDice || 'classic';
+          members[0].charGender = userProfile.defaultCharGender || 'male';
+          members[0].charSkinId = userProfile.equippedChar || 'default';
+          members[0].charFaceId = userProfile.charFaceId || 'default';
+          members[0].effectId = userProfile.equippedEffect || 'none';
+        }
         if (netP2P.isHost && netP2P.conns.length > 0) {
           netP2P.isOnlineMatch = true;
           netP2P.myPlayerId = 0;
@@ -15751,6 +15834,7 @@
         });
       });
     };
+    window._renderLobbyFn = renderLobby;
     renderLobby();
   }
 
@@ -15922,6 +16006,10 @@
 
   function openTurnOrderCardModal() {
     if (netP2P.isOnlineMatch && !netP2P.isHost) {
+      if (window._latestOrderState) {
+        renderSyncedOrderModal(window._latestOrderState);
+        return;
+      }
       $('modalRoot').innerHTML = `
         <div class="modal-backdrop">
           <div class="prop-modal-card text-center" style="max-width:360px;">
@@ -15946,6 +16034,9 @@
         netP2P.broadcast({ type: 'ORDER_STATE', order: ord });
       }
     };
+    if (netP2P.isOnlineMatch && netP2P.isHost) {
+      schedMatch(() => { if (phase === 'ORDER_SELECT') netP2P.broadcast({ type: 'ORDER_STATE', order: ord }); }, 450);
+    }
 
     const startNow = () => {
       if (phase !== 'ORDER_SELECT') return;
@@ -15960,13 +16051,13 @@
       sfx.setUiMatchTheme(!!uiPlayer);
       startMatchTimer();
       if (typeof triggerDealStartMoney === 'function') triggerDealStartMoney();
-      if (netP2P.isOnlineMatch && netP2P.isHost) {
-        netP2P.broadcast({ type: 'ORDER_DONE', firstPlayerIdx: currentPlayerIdx, uiIntroPlayerId });
-        netP2P.syncState(true);
-      }
       if (uiPlayer) {
         phase = 'INTRO_CINEMATIC';
         busy = true;
+        if (netP2P.isOnlineMatch && netP2P.isHost) {
+          netP2P.broadcast({ type: 'ORDER_DONE', firstPlayerIdx: currentPlayerIdx, uiIntroPlayerId });
+          netP2P.syncState(true);
+        }
         renderHUD();
         triggerUiAwakenIntro(uiPlayer.id);
         schedMatch(() => {
@@ -15974,13 +16065,19 @@
           busy = false;
           toast(`${players[currentPlayerIdx].name} đi đầu tiên!`);
           renderHUD();
+          if (netP2P.isOnlineMatch && netP2P.isHost) netP2P.syncState(true);
           startTurnTimer();
           maybeRunBot();
         }, 3800);
       } else {
+        phase = 'WAIT_ROLL';
+        busy = false;
+        if (netP2P.isOnlineMatch && netP2P.isHost) {
+          netP2P.broadcast({ type: 'ORDER_DONE', firstPlayerIdx: currentPlayerIdx, uiIntroPlayerId: null });
+          netP2P.syncState(true);
+        }
         showSplash('★ X2 TIỀN • TĂNG 100% KHI BẮT ĐẦU!', 'linear-gradient(90deg, #1e3a8a, #2563eb, #1e3a8a)');
         toast(`${players[currentPlayerIdx].name} đi đầu tiên!`);
-        phase = 'WAIT_ROLL';
         renderHUD();
         startTurnTimer();
         maybeRunBot();
@@ -17088,7 +17185,8 @@
         addLog(`🏷️ <b>${p.name}</b> dùng <b>Thẻ Giảm Giá 50%</b> tại <b>${t.name}</b> (còn ${fmt(rent)})!`, '#86efac');
         if (!p.isBot) toast(`🏷️ Đã tự động dùng Thẻ Giảm Giá 50% — chỉ trả ${fmt(rent)}!`);
       }
-      highlightTile(t.id, owner.id === 0 ? 0x22c55e : 0xfbbf24, 1900);
+      const myLocalOwnerId = netP2P.isOnlineMatch ? netP2P.myPlayerId : 0;
+      highlightTile(t.id, owner.id === myLocalOwnerId ? 0x22c55e : 0xfbbf24, 1900);
       spawn3DCoinTransfer(p.pos, owner.pos, 6); { const rp = tileWorldXZ(p.pos); spawn3DFloatText(rp.x, 2.55, rp.z, '-' + fmt(rent), '#fda4af'); }
       addLog(`💸 <b>${p.name}</b> trả <b>${fmt(rent)}</b> tiền thuê tại <b>${t.name}</b> cho ${owner.name}.`, '#fca5a5');
       queuePayment(p, owner, rent, `tiền thuê ${t.name}`, () => {
@@ -17099,6 +17197,22 @@
     };
     if (p.shieldCards > 0 && !p.isBot) {
       const rentEst = getRent(t);
+      const useAngelNow = () => {
+        p.shieldCards--;
+        sfx.money();
+        triggerCardEffect3D('angel', t.id, null, true);
+        showSplash('😇 THIÊN SỨ MIỄN PHÍ!', 'linear-gradient(180deg, #38bdf8 0%, #0284c7 100%)');
+        addLog(`🛡️ <b>${p.name}</b> dùng thẻ Thiên Thần miễn thuê tại <b>${t.name}</b>!`, '#a5b4fc');
+        renderHUD();
+        checkKtvmStealHouseSkill(p, owner, t, () => offerBuyoutIfPossible(p, t, owner));
+      };
+      if (netP2P.isRemotePlayer(p)) {
+        netP2P.askRemote(p, { kind: 'shield', tileName: t.name, rent: rentEst }, (dec) => {
+          if (dec && dec.action === 'use') useAngelNow();
+          else payNormally();
+        });
+        return;
+      }
       $('modalRoot').innerHTML = `
         <div class="modal-backdrop">
           <div class="prop-modal-card" style="max-width:390px;">
