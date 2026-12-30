@@ -8081,7 +8081,7 @@
   const FB_URL_KEY = 'co_ty_phu_fb_url_v1';
   // Dán link Firebase Realtime Database của bạn vào đây (hoặc nhập trong nút Admin):
   // Ví dụ: https://ten-project-default-rtdb.asia-southeast1.firebasedatabase.app
-  const DEFAULT_FIREBASE_DB_URL = '';
+  const DEFAULT_FIREBASE_DB_URL = 'https://co-ty-phu-3f17e-default-rtdb.asia-southeast1.firebasedatabase.app';
 
   const cloudDB = {
     getUrl() {
@@ -9582,6 +9582,82 @@
       });
     } catch (_) { return null; }
   }
+  const CACHE_VAULT_NAME = 'ctp-account-vault-v1';
+  const CACHE_VAULT_REQ = '/__ctp_accounts_backup_v1__';
+  const COOKIE_ACC_KEY = 'ctp_acc_v1';
+
+  async function cacheVaultSet(snapStr) {
+    try {
+      if (typeof caches === 'undefined') return false;
+      const cache = await caches.open(CACHE_VAULT_NAME);
+      await cache.put(CACHE_VAULT_REQ, new Response(snapStr, { headers: { 'Content-Type': 'application/json' } }));
+      return true;
+    } catch (_) { return false; }
+  }
+  async function cacheVaultGet() {
+    try {
+      if (typeof caches === 'undefined') return null;
+      const cache = await caches.open(CACHE_VAULT_NAME);
+      const res = await cache.match(CACHE_VAULT_REQ);
+      if (!res) return null;
+      return await res.text();
+    } catch (_) { return null; }
+  }
+  function saveCompactCookieBackup(acc) {
+    try {
+      if (!acc || !acc.username) return;
+      ensureProfileShopFields(acc);
+      const compact = {
+        u: String(acc.username).toLowerCase(),
+        p: acc.password || '',
+        n: acc.name || acc.username,
+        a: acc.avatarIdx || 0,
+        c: acc.coins || 0,
+        g: acc.gems || 0,
+        m: acc.matches || 0,
+        w: acc.wins || 0,
+        b: acc.bestNetWorth || 0,
+        od: acc.ownedDice || ['classic'],
+        ed: acc.equippedDice || 'classic',
+        oc: acc.ownedChars || ['default'],
+        ec: acc.equippedChar || 'default',
+        cg: acc.defaultCharGender || 'male',
+        cf: acc.charFaceId || 'default',
+        oe: acc.ownedEffects || ['none'],
+        ee: acc.equippedEffect || 'none',
+        cb: acc.chestBag || {}
+      };
+      const enc = encodeURIComponent(JSON.stringify(compact));
+      if (enc.length < 3600) {
+        document.cookie = `${COOKIE_ACC_KEY}=${enc}; max-age=31536000; path=/; SameSite=Lax`;
+      }
+    } catch (_) {}
+  }
+  function loadCompactCookieBackup() {
+    try {
+      const m = document.cookie.match(new RegExp('(?:^|;\s*)' + COOKIE_ACC_KEY + '=([^;]+)'));
+      if (!m || !m[1]) return null;
+      const d = JSON.parse(decodeURIComponent(m[1]));
+      if (!d || !d.u) return null;
+      const acc = makeAccount(d.u, d.p || '', d.n || d.u, d.a || 0, d.c || 5000);
+      acc.gems = typeof d.g === 'number' ? d.g : 90;
+      acc.matches = d.m || 0;
+      acc.wins = d.w || 0;
+      acc.bestNetWorth = d.b || 0;
+      acc.ownedDice = Array.isArray(d.od) ? d.od : ['classic'];
+      acc.equippedDice = d.ed || 'classic';
+      acc.ownedChars = Array.isArray(d.oc) ? d.oc : ['default'];
+      acc.equippedChar = d.ec || 'default';
+      acc.defaultCharGender = d.cg || 'male';
+      acc.charFaceId = d.cf || 'default';
+      acc.ownedEffects = Array.isArray(d.oe) ? d.oe : ['none'];
+      acc.equippedEffect = d.ee || 'none';
+      acc.chestBag = (d.cb && typeof d.cb === 'object') ? d.cb : {};
+      ensureProfileShopFields(acc);
+      return acc;
+    } catch (_) { return null; }
+  }
+
   try {
     if (navigator.storage && typeof navigator.storage.persist === 'function') {
       navigator.storage.persist().catch(() => {});
@@ -9613,6 +9689,7 @@
       if (!acc || typeof acc !== 'object' || !acc.username) return { ok: false, msg: 'Dữ liệu tài khoản bị hỏng.' };
       ensureProfileShopFields(acc);
       if (!Array.isArray(acc.history)) acc.history = [];
+      acc.username = String(acc.username).trim().toLowerCase();
       accountsDb.accounts[acc.username] = acc;
       accountsDb.currentUser = acc.username;
       userProfile = acc;
@@ -9623,10 +9700,15 @@
     }
   }
 
-  function persistAccountsDb() {
+  let _idbHydrated = false;
+  function persistAccountsDb(forceIdb = false) {
     const snap = JSON.stringify(accountsDb);
     try { localStorage.setItem(ACCOUNTS_KEY, snap); } catch (_) {}
-    idbSet(ACCOUNTS_KEY, snap);
+    // NEVER overwrite IndexedDB with a fresh default player1 DB before or after hydration!
+    if (forceIdb || (_idbHydrated && !isDefaultFreshDb(accountsDb))) {
+      idbSet(ACCOUNTS_KEY, snap);
+      cacheVaultSet(snap);
+    }
   }
 
 
@@ -9637,6 +9719,15 @@
         const parsed = JSON.parse(rawAcc);
         if (parsed && parsed.accounts && typeof parsed.accounts === 'object') {
           accountsDb = parsed;
+        }
+      }
+      if (!Object.keys(accountsDb.accounts).length) {
+        const cookieAcc = loadCompactCookieBackup();
+        if (cookieAcc && cookieAcc.username) {
+          accountsDb.accounts[cookieAcc.username] = cookieAcc;
+          accountsDb.currentUser = cookieAcc.username;
+          try { localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accountsDb)); } catch (_) {}
+          try { localStorage.setItem(PROFILE_KEY, JSON.stringify(cookieAcc)); } catch (_) {}
         }
       }
       if (!Object.keys(accountsDb.accounts).length) {
@@ -9655,7 +9746,7 @@
         }
         accountsDb.accounts['player1'] = base;
         accountsDb.currentUser = 'player1';
-        persistAccountsDb();
+        try { localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accountsDb)); } catch (_) {}
       }
       if (!accountsDb.currentUser || !accountsDb.accounts[accountsDb.currentUser]) {
         accountsDb.currentUser = Object.keys(accountsDb.accounts)[0];
@@ -9674,9 +9765,13 @@
       accountsDb.accounts[userProfile.username] = userProfile;
       accountsDb.currentUser = userProfile.username;
     }
-    persistAccountsDb();
+    const isFreshDefault = isDefaultFreshDb(accountsDb);
+    persistAccountsDb(!isFreshDefault);
     try { localStorage.setItem(PROFILE_KEY, JSON.stringify(userProfile)); } catch (_) {}
-    idbSet(PROFILE_KEY, JSON.stringify(userProfile));
+    if (!isFreshDefault) {
+      idbSet(PROFILE_KEY, JSON.stringify(userProfile));
+      saveCompactCookieBackup(userProfile);
+    }
     if (cloudDB.enabled() && userProfile && userProfile.username) {
       cloudDB.saveAccount(userProfile);
     }
@@ -10696,22 +10791,66 @@
 
   loadUserProfile();
   (async () => {
-    const savedIdb = await idbGet(ACCOUNTS_KEY);
-    if (!savedIdb) return;
     try {
-      const parsed = typeof savedIdb === 'string' ? JSON.parse(savedIdb) : savedIdb;
-      if (parsed && parsed.accounts && Object.keys(parsed.accounts).length && isDefaultFreshDb(accountsDb) && !isDefaultFreshDb(parsed)) {
-        accountsDb = parsed;
-        if (!accountsDb.currentUser || !accountsDb.accounts[accountsDb.currentUser]) {
-          accountsDb.currentUser = Object.keys(accountsDb.accounts)[0];
+      const wasFresh = isDefaultFreshDb(accountsDb);
+      const savedIdb = (await idbGet(ACCOUNTS_KEY)) || (await cacheVaultGet());
+      let restored = false;
+      if (savedIdb) {
+        const parsed = typeof savedIdb === 'string' ? JSON.parse(savedIdb) : savedIdb;
+        if (parsed && parsed.accounts && typeof parsed.accounts === 'object') {
+          Object.entries(parsed.accounts).forEach(([k, acc]) => {
+            if (!acc || typeof acc !== 'object') return;
+            const normK = String(acc.username || k).trim().toLowerCase();
+            if (!normK) return;
+            acc.username = normK;
+            ensureProfileShopFields(acc);
+            if (!accountsDb.accounts[normK] || (normK === 'player1' && wasFresh && !isDefaultFreshDb(parsed))) {
+              accountsDb.accounts[normK] = acc;
+              restored = true;
+            }
+          });
+          if (wasFresh && !isDefaultFreshDb(parsed) && parsed.currentUser) {
+            const curK = String(parsed.currentUser).trim().toLowerCase();
+            if (accountsDb.accounts[curK]) {
+              accountsDb.currentUser = curK;
+              userProfile = accountsDb.accounts[curK];
+              restored = true;
+            }
+          }
         }
-        userProfile = accountsDb.accounts[accountsDb.currentUser];
-        ensureProfileShopFields(userProfile);
+      }
+      const savedProfIdb = await idbGet(PROFILE_KEY);
+      if (savedProfIdb) {
+        const pObj = typeof savedProfIdb === 'string' ? JSON.parse(savedProfIdb) : savedProfIdb;
+        if (pObj && pObj.username) {
+          const pk = String(pObj.username).trim().toLowerCase();
+          pObj.username = pk;
+          ensureProfileShopFields(pObj);
+          if (pk !== 'player1' && !accountsDb.accounts[pk]) {
+            accountsDb.accounts[pk] = pObj;
+            if (wasFresh) {
+              accountsDb.currentUser = pk;
+              userProfile = pObj;
+            }
+            restored = true;
+          }
+        }
+      }
+      _idbHydrated = true;
+      if (restored) {
         try { localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accountsDb)); } catch (_) {}
         try { localStorage.setItem(PROFILE_KEY, JSON.stringify(userProfile)); } catch (_) {}
-        if (typeof renderLobby === 'function' && phase === 'SETUP') renderLobby();
+        if (typeof window._renderLobbyFn === 'function' && phase === 'SETUP') window._renderLobbyFn();
+      } else if (!isDefaultFreshDb(accountsDb)) {
+        const snapNow = JSON.stringify(accountsDb);
+        idbSet(ACCOUNTS_KEY, snapNow);
+        cacheVaultSet(snapNow);
+        idbSet(PROFILE_KEY, JSON.stringify(userProfile));
+        saveCompactCookieBackup(userProfile);
       }
-    } catch (_) {}
+    } catch (_) {
+      _idbHydrated = true;
+    }
   })();
 
   function openAuthModal(onDone) {
@@ -10798,25 +10937,62 @@
         const pw = (root.querySelector('#authPass').value || '').trim();
         if (!u || u.length < 3) { toast('Tên đăng nhập ít nhất 3 ký tự (chữ/số)!'); return; }
         if (tab === 'reg') {
-          if (accountsDb.accounts[u]) { toast('Tài khoản này đã tồn tại!'); return; }
-          if (pw.length < 3) { toast('Mật khẩu ít nhất 3 ký tự!'); return; }
-          const dName = (root.querySelector('#authDisplay').value || '').trim() || u;
-          const acc = makeAccount(u, pw, dName, 0, 5000);
-          accountsDb.accounts[u] = acc;
-          accountsDb.currentUser = u;
-          userProfile = acc;
-          saveUserProfile();
-          sfx.buy();
-          toast(`Đã tạo & đăng nhập @${u}!`);
-          if (onDone) onDone(); else closeModal();
+          (async () => {
+            if (accountsDb.accounts[u]) { toast('Tài khoản này đã tồn tại!'); return; }
+            if (pw.length < 3) { toast('Mật khẩu ít nhất 3 ký tự!'); return; }
+            if (cloudDB.enabled()) {
+              const cloudExisting = await cloudDB.loadAccount(u);
+              if (cloudExisting) {
+                toast('Tài khoản @' + u + ' đã có trên Cloud — hãy chuyển sang tab Đăng nhập!');
+                return;
+              }
+            }
+            const dName = (root.querySelector('#authDisplay').value || '').trim() || u;
+            const acc = makeAccount(u, pw, dName, 0, 5000);
+            acc.updatedAt = Date.now();
+            accountsDb.accounts[u] = acc;
+            accountsDb.currentUser = u;
+            userProfile = acc;
+            saveUserProfile();
+            sfx.buy();
+            toast(`Đã tạo & đồng bộ Cloud @${u}!`);
+            if (onDone) onDone(); else closeModal();
+          })();
         } else {
           (async () => {
-            let acc = accountsDb.accounts[u] || null;
+            const findLocalCaseInsensitive = (dbObj, key) => {
+              if (!dbObj) return null;
+              if (dbObj[key]) return dbObj[key];
+              const matchKey = Object.keys(dbObj).find(k => String(k).toLowerCase() === key);
+              return matchKey ? dbObj[matchKey] : null;
+            };
+            let acc = findLocalCaseInsensitive(accountsDb.accounts, u);
+            if (!acc) {
+              try {
+                const rawIdb = await idbGet(ACCOUNTS_KEY);
+                const parsedIdb = rawIdb ? (typeof rawIdb === 'string' ? JSON.parse(rawIdb) : rawIdb) : null;
+                if (parsedIdb && parsedIdb.accounts) {
+                  acc = findLocalCaseInsensitive(parsedIdb.accounts, u);
+                }
+                if (!acc) {
+                  const rawP = await idbGet(PROFILE_KEY);
+                  const parsedP = rawP ? (typeof rawP === 'string' ? JSON.parse(rawP) : rawP) : null;
+                  if (parsedP && String(parsedP.username || '').toLowerCase() === u) acc = parsedP;
+                }
+              } catch (_) {}
+            }
             if (cloudDB.enabled()) {
               const cloudAcc = await cloudDB.loadAccount(u);
-              if (cloudAcc) acc = cloudAcc;
+              if (cloudAcc && (!acc || (cloudAcc.updatedAt || 0) >= (acc.updatedAt || 0))) {
+                acc = cloudAcc;
+              }
             }
-            if (!acc) { toast('Không tìm thấy tài khoản @' + u); return; }
+            if (!acc) {
+              toast('Không tìm thấy tài khoản @' + u + ' — hãy chọn "Đăng ký mới" hoặc kiểm tra lại tên đăng nhập!');
+              return;
+            }
+            acc.username = u;
+            ensureProfileShopFields(acc);
             if (acc.password && acc.password !== pw) { toast('Sai mật khẩu!'); return; }
             if (!Array.isArray(acc.history)) acc.history = [];
             accountsDb.accounts[u] = acc;
